@@ -131,7 +131,61 @@ def test_sanitize_filename_nfkc_normalization() -> None:
 
 
 def test_sanitize_filename_length_limit() -> None:
-    assert len(sanitize_filename("x" * 400)) == 250
+    """Лимит — 240 БАЙТ UTF-8 (запас под расширение и '.part'), не 250 символов."""
+    assert len(sanitize_filename("x" * 400)) == 240
+    assert len(sanitize_filename("x" * 400).encode("utf-8")) == 240
+
+
+def test_sanitize_filename_limits_bytes_not_characters() -> None:
+    """РЕГРЕССИЯ: кириллица/эмодзи — 2 байта на символ, старый лимит «250 символов»
+    давал 500+ байт и ENAMETOOLONG при записи.
+    """
+    name = sanitize_filename("П" * 400)
+    assert len(name.encode("utf-8")) <= 240
+    assert len(name) == 120
+
+    emoji = sanitize_filename("🙂" * 200)
+    assert len(emoji.encode("utf-8")) <= 240
+
+
+def test_sanitize_filename_truncation_does_not_split_multibyte() -> None:
+    """Обрезка по байтам не должна рвать многобайтовый символ пополам."""
+    name = sanitize_filename("a" * 239 + "🙂")
+    assert name.encode("utf-8").decode("utf-8") == name
+    assert len(name.encode("utf-8")) <= 240
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("CON", "_CON"),
+        ("con", "_con"),
+        ("CoM3", "_CoM3"),
+        ("nul", "_nul"),
+        ("LPT1", "_LPT1"),
+        ("COM9", "_COM9"),
+        ("PRN", "_PRN"),
+        ("AUX", "_AUX"),
+    ],
+)
+def test_sanitize_filename_escapes_windows_reserved(raw: str, expected: str) -> None:
+    """РЕГРЕССИЯ: «CON.mp3» создаётся, но читается только через '\\\\?\\' — экранируем."""
+    assert sanitize_filename(raw) == expected
+
+
+def test_sanitize_filename_reserved_with_extension_is_escaped() -> None:
+    """Зарезервированное имя с расширением тоже экранируется, обычные — нет."""
+    assert sanitize_filename("CON.txt") == "_CON.txt"
+    assert sanitize_filename("concert") == "concert"
+    assert sanitize_filename("C1H4") == "C1H4"
+    assert sanitize_filename("COM0") == "COM0"
+
+
+def test_sanitize_filename_strips_trailing_dots_and_spaces_together() -> None:
+    """РЕГРЕССИЯ: 'name. . ' и 'name .' → 'name' (Windows отбрасывает и точки, и пробелы)."""
+    assert sanitize_filename("name. . ") == "name"
+    assert sanitize_filename("name .") == "name"
+    assert sanitize_filename("track 01 ") == "track 01"
 
 
 def test_sanitize_path_cleans_every_component() -> None:
@@ -479,6 +533,18 @@ def test_placeholders_lists_match_config() -> None:
     from ymd.config import PATH_PLACEHOLDERS
 
     assert set(PLACEHOLDERS) == set(PATH_PLACEHOLDERS)
+
+
+def test_placeholder_substitution_is_single_pass() -> None:
+    """РЕГРЕССИЯ на §2.5: подстановка однопроходная — '{album}' в названии трека
+    не подставляется повторно вместо значения альбома.
+    """
+    namer = FileNamer()
+    info = track_info(title="{album}", album="Real Album")
+    assert namer.format_filename(info, "{album} - {title}", ".mp3") == "Real Album - {album}.mp3"
+
+    info2 = track_info(title="{artists} ft {id}", artists=["Someone"], id=42)
+    assert namer.format_filename(info2, "{title}", ".mp3") == "{artists} ft {id}.mp3"
 
 
 def test_unknown_placeholder_stays_literal_current_behavior() -> None:

@@ -60,16 +60,25 @@ def test_defaults() -> None:
 
 
 def test_all_source_flags_map_to_config() -> None:
-    for flag, attr in (
-        ("--url", "url"),
-        ("--track-id", "track_id"),
-        ("--album-id", "album_id"),
-        ("--artist-id", "artist_id"),
-        ("--playlist-id", "playlist_id"),
+    for flag, attr, value in (
+        ("--url", "url", "X"),
+        ("--track-id", "track_id", 42),
+        ("--album-id", "album_id", 43),
+        ("--artist-id", "artist_id", 44),
+        ("--playlist-id", "playlist_id", "X"),
     ):
-        _parser, config = parse_args([flag, "X"])
-        assert getattr(config, attr) == "X"
+        _parser, config = parse_args([flag, str(value)])
+        assert getattr(config, attr) == value
         assert _source_provided(config)
+
+
+@pytest.mark.parametrize("flag", ["--track-id", "--album-id", "--artist-id"])
+@pytest.mark.parametrize("value", ["0", "-5", "abc", "12x", "1.5"])
+def test_numeric_source_ids_must_be_positive(flag: str, value: str) -> None:
+    """Числовые ID валидируются как положительные int (выход с кодом 2)."""
+    with pytest.raises(SystemExit) as exc:
+        parse_args([flag, value])
+    assert exc.value.code == 2
 
 
 def test_no_source_is_allowed_at_parser_level() -> None:

@@ -120,10 +120,28 @@ def converter() -> AudioConverter:
 # --------------------------------------------------------------------------- #
 
 
-def test_explicit_ffmpeg_path() -> None:
-    conv = AudioConverter(ffmpeg_path="/opt/ffmpeg")
-    assert conv.ffmpeg_path == "/opt/ffmpeg"
+def test_explicit_ffmpeg_path(tmp_path: Path) -> None:
+    """Явный путь принимается, только если это исполняемый файл."""
+    binary = tmp_path / "ffmpeg"
+    binary.write_bytes(b"#!/bin/sh\n")
+    binary.chmod(0o755)
+
+    conv = AudioConverter(ffmpeg_path=str(binary))
+    assert conv.ffmpeg_path == str(binary)
     assert conv.ffmpeg_available()
+
+
+def test_explicit_ffmpeg_path_missing_is_not_used(tmp_path: Path) -> None:
+    """Несуществующий путь не запускается как процесс: ffmpeg считается недоступным."""
+    conv = AudioConverter(ffmpeg_path=str(tmp_path / "opt" / "ffmpeg"))
+    assert conv.ffmpeg_path is None
+    assert not conv.ffmpeg_available()
+
+
+def test_explicit_ffmpeg_path_directory_is_not_used(tmp_path: Path) -> None:
+    """Каталог вместо бинарника — тоже «ffmpeg не найден», а не OSError при запуске."""
+    conv = AudioConverter(ffmpeg_path=str(tmp_path))
+    assert conv.ffmpeg_path is None
 
 
 def test_ffmpeg_path_falls_back_to_which(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -210,8 +228,15 @@ def test_native_rename_error_propagates(
     monkeypatch.setattr("shutil.move", boom)
     src = tmp_path / "track.m4a"
     src.write_bytes(b"native")
-    with pytest.raises(OSError):
+
+    # OSError не «протёк» наружу: downloader ловит ConversionError и помечает
+    # ошибкой один трек, а весь запуск (в main.py ConversionError = выход с кодом).
+    with pytest.raises(ConversionError) as exc:
         converter.convert(src, plan_native(".flac"))
+
+    assert "disk gone" in str(exc.value)
+    assert isinstance(exc.value.__cause__, OSError)
+    assert src.read_bytes() == b"native"
 
 
 # --------------------------------------------------------------------------- #
@@ -273,7 +298,11 @@ def test_transcode_arguments(tmp_path: Path, converter: AudioConverter, ffmpeg: 
     assert args[args.index("-c:a") : args.index("-c:a") + 2] == ["-c:a", "libmp3lame"]
     assert args[args.index("-b:a") : args.index("-b:a") + 2] == ["-b:a", "320k"]
     assert "-map_metadata" in args
-    assert args[-1] == str(tmp_path / "track.mp3")
+    # ffmpeg пишет в соседний '.part' — готовый файл появляется одной
+    # атомарной операцией (os.replace), без частичного target
+    assert args[-1] == str(tmp_path / "track.mp3.part")
+    assert (tmp_path / "track.mp3").read_bytes() == b"x" * 1024
+    assert not (tmp_path / "track.mp3.part").exists()
     assert not src.exists()  # успех — исходник удалён
 
 
@@ -497,3 +526,64 @@ def test_source_unlink_error_is_ignored(
     monkeypatch.setattr(Path, "unlink", only_source)
 
     assert converter.convert(src, plan_transcode()) == tmp_path / "t.mp3"
+
+
+# --------------------------------------------------------------------------- #
+#  Атомарность и Ctrl+C (§1.3)
+# --------------------------------------------------------------------------- #
+
+
+def test_keyboard_interrupt_during_ffmpeg_leaves_nothing(
+    tmp_path: Path,
+    converter: AudioConverter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ctrl+C внутри ffmpeg: ни '.part', ни частичного target; исходник цел."""
+
+    def interrupted(cmd: list[str], **_k: Any) -> Any:
+        Path(cmd[-1]).write_bytes(b"half-written")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("subprocess.run", interrupted)
+    src = tmp_path / "t.m4a"
+    src.write_bytes(b"native")
+
+    with pytest.raises(KeyboardInterrupt):
+        converter.convert(src, plan_transcode())
+
+    assert list(tmp_path.glob("*.part")) == []
+    assert not (tmp_path / "t.mp3").exists()
+    assert src.read_bytes() == b"native"
+
+
+def test_stale_part_file_does_not_block_conversion(
+    tmp_path: Path, converter: AudioConverter, ffmpeg: FakeFFmpeg
+) -> None:
+    """'.part' от прошлого убитого запуска удаляется до вызова ffmpeg (иначе '-n' молча отказывает)."""
+    (tmp_path / "t.mp3.part").write_bytes(b"stale")
+    src = tmp_path / "t.m4a"
+    src.write_bytes(b"native")
+
+    assert converter.convert(src, plan_transcode()) == tmp_path / "t.mp3"
+    assert ffmpeg.called
+    assert (tmp_path / "t.mp3").read_bytes() == b"x" * 1024
+    assert not (tmp_path / "t.mp3.part").exists()
+
+
+def test_target_absent_while_ffmpeg_runs(
+    tmp_path: Path, converter: AudioConverter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Во время работы ffmpeg целевого файла нет вовсе — он появляется в конце."""
+    seen: list[bool] = []
+
+    class ProbeFFmpeg(FakeFFmpeg):
+        def __call__(self, args: list[str], **kwargs: Any) -> Any:
+            seen.append((tmp_path / "t.mp3").exists())
+            return super().__call__(args, **kwargs)
+
+    monkeypatch.setattr("subprocess.run", ProbeFFmpeg())
+    src = tmp_path / "t.m4a"
+    src.write_bytes(b"native")
+
+    assert converter.convert(src, plan_transcode()) == tmp_path / "t.mp3"
+    assert seen == [False]

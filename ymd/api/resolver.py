@@ -27,12 +27,12 @@ HTML-разбор — только крайний fallback, основной п�
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from typing import Any
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
-from yandex_music import Client, Track, Album, Artist, Playlist
+from yandex_music import Album, Artist, Client, Track
 
 from ymd.exceptions import ResolveError
 from ymd.filesystem.paths import SourceType
@@ -41,7 +41,7 @@ from ymd.filesystem.paths import SourceType
 class TrackListSource:
     """Готовый список треков без объекта-носителя (треки артиста, лайки)."""
 
-    def __init__(self, tracks: list, title: str = ''):
+    def __init__(self, tracks: list, title: str = ""):
         self.tracks = tracks
         self.track_count = len(tracks)
         self.title = title
@@ -54,15 +54,15 @@ class LikedPlaylist(TrackListSource):
     """Лёгкая обёртка плейлиста «Мне нравится» (у API нет единого объекта)."""
 
     def __init__(self, tracks: list):
-        super().__init__(tracks, title='Мне нравится')
-        self.owner = {'login': 'liked'}
-        self.kind = 'liked'
+        super().__init__(tracks, title="Мне нравится")
+        self.owner = {"login": "liked"}
+        self.kind = "liked"
 
 
 class AlbumsSource:
     """Набор альбомов/подкастов артиста (аналог ArtistAlbums)."""
 
-    def __init__(self, albums: list, artist: Optional[Artist] = None):
+    def __init__(self, albums: list, artist: Artist | None = None):
         self.albums = albums
         self.artist = artist
         self.album_count = len(albums)
@@ -77,7 +77,11 @@ class ResolvedSource:
 
     source: Any
     source_type: SourceType
-    playlist_title: Optional[str] = None
+    playlist_title: str | None = None
+
+
+# Автоплейлист треков артиста: kind/playlist_uuid вида 'ar.<uuid>'
+_ARTIST_PLAYLIST_RE = re.compile(r"ar\.", re.IGNORECASE)
 
 
 class LinkResolver:
@@ -92,13 +96,14 @@ class LinkResolver:
         self.client = client
 
         # Регулярные выражения (по path без query/fragment)
-        self.track_re = re.compile(r'/track(?:/from/[^/]+(?:/[^/]+)?)?/(\d+)')
-        self.track_plain_re = re.compile(r'/track/(\d+)')
-        self.album_re = re.compile(r'/album/(\d+)')
-        self.artist_re = re.compile(r'/artist/(\d+)(/tracks|/podcasts)?')
+        # track_re покрывает и /track/<id>, и /album/<id>/track/<id>,
+        # и форму расшаривания /track/from/<тип>/<родитель>/<id>
+        self.track_re = re.compile(r"/track(?:/from/[a-z]+/[^/]+)?/(\d+)")
+        self.album_re = re.compile(r"/album/(\d+)")
+        self.artist_re = re.compile(r"/artist/(\d+)(/tracks|/podcasts)?")
         # Старый формат ДО нового: users/<login>/playlists/<kind>
-        self.playlist_legacy_re = re.compile(r'/users/([^/]+)/playlists/([^/?#]+)')
-        self.playlist_re = re.compile(r'/playlists/([^/?#]+)')
+        self.playlist_legacy_re = re.compile(r"/users/([^/]+)/playlists/([^/?#]+)")
+        self.playlist_re = re.compile(r"/playlists/([^/?#]+)")
 
     def resolve(self, url_or_id: str) -> Any:
         """
@@ -119,53 +124,53 @@ class LinkResolver:
         """Разрешает ссылку/ID и определяет тип источника (SourceType)."""
         raw = str(url_or_id).strip()
         if not raw:
-            raise ResolveError('Пустая ссылка')
+            raise ResolveError("Пустая ссылка")
 
         # Одиночный числовой ID
         if raw.isdigit():
             return ResolvedSource(self.resolve_track_id(int(raw)), SourceType.TRACK)
 
         # «music.yandex.ru/album/1» без схемы — добавляем https://
-        probe = raw if '://' in raw else f'https://{raw}'
+        probe = raw if "://" in raw else f"https://{raw}"
         parsed = urlparse(probe)
-        path = parsed.path or ''
-        if not path.startswith('/'):
-            path = '/' + path
+        path = parsed.path or ""
+        if not path.startswith("/"):
+            path = "/" + path
 
         # URL с query (utm) и fragment (#) — query/fragment уже отрезаны urlparse
 
-        # Трек (в т.ч. /album/<id>/track/<id>) — проверяем раньше альбома
-        match = self.track_plain_re.search(path)
+        # Трек (в т.ч. /album/<id>/track/<id> и /track/from/.../<id>) — раньше альбома
+        match = self.track_re.search(path)
         if match:
-            return ResolvedSource(self.resolve_track_id(int(match.group(1))),
-                                  SourceType.TRACK)
+            return ResolvedSource(self.resolve_track_id(int(match.group(1))), SourceType.TRACK)
 
         # Альбом
         match = self.album_re.search(path)
         if match:
-            return ResolvedSource(self.resolve_album_id(int(match.group(1))),
-                                  SourceType.ALBUM)
+            return ResolvedSource(self.resolve_album_id(int(match.group(1))), SourceType.ALBUM)
 
         # Исполнитель: дискография, треки (/tracks) или подкасты (/podcasts)
         match = self.artist_re.search(path)
         if match:
             artist_id = int(match.group(1))
-            suffix = (match.group(2) or '').strip('/')
-            if suffix == 'tracks':
-                return ResolvedSource(self._resolve_artist_tracks(artist_id),
-                                      SourceType.ARTIST_TRACKS)
-            if suffix == 'podcasts':
-                return ResolvedSource(self._resolve_artist_podcasts(artist_id),
-                                      SourceType.ARTIST_PODCASTS)
-            return ResolvedSource(self.resolve_artist_id(artist_id),
-                                  SourceType.ARTIST_DISCOGRAPHY)
+            suffix = (match.group(2) or "").strip("/")
+            if suffix == "tracks":
+                return ResolvedSource(
+                    self._resolve_artist_tracks(artist_id), SourceType.ARTIST_TRACKS
+                )
+            if suffix == "podcasts":
+                return ResolvedSource(
+                    self._resolve_artist_podcasts(artist_id), SourceType.ARTIST_PODCASTS
+                )
+            return ResolvedSource(self.resolve_artist_id(artist_id), SourceType.ARTIST_DISCOGRAPHY)
 
         # Старый формат плейлиста: users/<login>/playlists/<kind>
         # (важно: раньше общего playlists/-паттерна)
         match = self.playlist_legacy_re.search(path)
         if match:
             return self._as_playlist_resolved(
-                self._resolve_owner_playlist(match.group(1), match.group(2)))
+                self._resolve_owner_playlist(match.group(1), match.group(2))
+            )
 
         # Новый формат: playlists/<uuid>, в т.ч. playlists/lk.<uuid> и ar.<uuid>
         match = self.playlist_re.search(path)
@@ -174,26 +179,35 @@ class LinkResolver:
             # lk.<uuid> — уникальный UUID конкретного плейлиста «Мне нравится»,
             # он резолвится через API как обычный плейлист (client.playlist).
             # Свои лайки возвращает только ключевое слово likes/liked.
-            if playlist_id.lower() in ('likes', 'liked'):
+            if playlist_id.lower() in ("likes", "liked"):
                 return self._as_playlist_resolved(self._resolve_liked_playlist())
             # ar.<uuid> — автоплейлист треков артиста: типизируется как треки
             # артиста (шаблон {artists}/{artists} - {title}, без папки-плейлиста).
             return self._as_playlist_resolved(
-                self._resolve_playlist_uuid(playlist_id), fallback_id=playlist_id)
+                self._resolve_playlist_uuid(playlist_id), fallback_id=playlist_id
+            )
 
         raise ResolveError(f"Не удалось распознать ссылку: {url_or_id}")
 
     @staticmethod
-    def _as_playlist_resolved(playlist: Any, fallback_id: str = '') -> ResolvedSource:
+    def _as_playlist_resolved(playlist: Any, fallback_id: str = "") -> ResolvedSource:
         """
         Оборачивает плейлист в ResolvedSource: имя берём из playlist.title
         (task §3.1: title = playlist.title or 'Плейлист'). Очистка недопустимых
         символов ФС происходит позже — FileNamer вызывает sanitize_filename
         для каждого компонента пути.
         """
-        title = str(getattr(playlist, 'title', '') or '') or 'Плейлист'
-        kind = str(getattr(playlist, 'kind', '') or fallback_id or '')
-        if kind.lower().startswith('ar.'):
+        title = str(getattr(playlist, "title", "") or "") or "Плейлист"
+        kind = str(getattr(playlist, "kind", "") or fallback_id or "")
+        # Автоплейлист треков артиста (ar.<uuid>) использует шаблон артиста, а не
+        # плейлиста: папка {playlist} для него не создаётся. Префикс ищем в любом
+        # из идентификаторов — API отдаёт его и в kind, и в playlist_uuid.
+        identifiers = [fallback_id, kind]
+        for attr in ("kind", "playlist_uuid", "uuid"):
+            value = str(getattr(playlist, attr, "") or "")
+            if value:
+                identifiers.append(value)
+        if any(_ARTIST_PLAYLIST_RE.match(str(item)) for item in identifiers):
             source_type = SourceType.ARTIST_TRACKS
         else:
             source_type = SourceType.PLAYLIST
@@ -242,14 +256,14 @@ class LinkResolver:
         """
         pid = str(playlist_id).strip()
         if not pid:
-            raise ResolveError('Пустой ID плейлиста')
+            raise ResolveError("Пустой ID плейлиста")
 
         low = pid.lower()
-        if low in ('likes', 'liked'):
+        if low in ("likes", "liked"):
             return self._resolve_liked_playlist()
 
-        if '/' in pid:
-            owner, kind = pid.split('/', 1)
+        if "/" in pid:
+            owner, kind = pid.split("/", 1)
             return self._resolve_owner_playlist(owner, kind)
 
         return self._resolve_playlist_uuid(pid)
@@ -258,8 +272,8 @@ class LinkResolver:
         """Как resolve_playlist, но сообщает тип источника (для шаблона путей)."""
         pid = str(playlist_id).strip()
         if not pid:
-            raise ResolveError('Пустой ID плейлиста')
-        if pid.lower() in ('likes', 'liked'):
+            raise ResolveError("Пустой ID плейлиста")
+        if pid.lower() in ("likes", "liked"):
             return self._as_playlist_resolved(self._resolve_liked_playlist())
         return self._as_playlist_resolved(self.resolve_playlist(pid), fallback_id=pid)
 
@@ -271,16 +285,16 @@ class LinkResolver:
 
         ArtistTracks отдаёт полноценные Track — догружать нечего.
         """
-        tracks: List[Any] = []
+        tracks: list[Any] = []
         page = 0
         while True:
             result = self.client.artists_tracks(artist_id, page=page, page_size=100)
-            batch = getattr(result, 'tracks', None) if result is not None else None
+            batch = getattr(result, "tracks", None) if result is not None else None
             if not batch:
                 break
             tracks.extend(batch)
-            pager = getattr(result, 'pager', None)
-            total = getattr(pager, 'total', None) if pager is not None else None
+            pager = getattr(result, "pager", None)
+            total = getattr(pager, "total", None) if pager is not None else None
             if total is None or len(tracks) >= int(total):
                 break
             page += 1
@@ -297,18 +311,18 @@ class LinkResolver:
         (meta_type='podcast'). Выпуски таких релизов — обычные треки, и скачиваются
         тем же путём, что и альбомы.
         """
-        albums: List[Any] = []
+        albums: list[Any] = []
         fetched = 0
         page = 0
         while True:
             result = self.client.artists_direct_albums(artist_id, page=page, page_size=100)
-            batch = getattr(result, 'albums', None) if result is not None else None
+            batch = getattr(result, "albums", None) if result is not None else None
             if not batch:
                 break
             fetched += len(batch)
-            albums.extend(a for a in batch if getattr(a, 'meta_type', None) == 'podcast')
-            pager = getattr(result, 'pager', None)
-            total = getattr(pager, 'total', None) if pager is not None else None
+            albums.extend(a for a in batch if getattr(a, "meta_type", None) == "podcast")
+            pager = getattr(result, "pager", None)
+            total = getattr(pager, "total", None) if pager is not None else None
             if total is None or fetched >= int(total):
                 break
             page += 1
@@ -336,7 +350,7 @@ class LinkResolver:
             тем маршрутом не отдаётся (not-found), берём GET /playlist/<kind>.
         """
         low = str(kind).strip()
-        if low.lower() in ('likes', 'liked'):
+        if low.lower() in ("likes", "liked"):
             return self._resolve_liked_playlist(owner)
         if self._is_generated_kind(low):
             return self._resolve_playlist_uuid(low)
@@ -351,22 +365,22 @@ class LinkResolver:
     @staticmethod
     def _is_generated_kind(kind: str) -> bool:
         """Служебные kind генерируемых плейлистов: lk.<uuid>, ar.<uuid>, uza.<uuid>..."""
-        return bool(re.match(r'^[a-z]{2,5}\.', str(kind).lower()))
+        return bool(re.match(r"^[a-z]{2,5}\.", str(kind).lower()))
 
     def _is_self_owner(self, owner: str) -> bool:
         """'me', uid или логин текущего аккаунта."""
         low = str(owner).strip().lower()
-        if low in ('me', ''):
+        if low in ("me", ""):
             return True
         try:
-            if str(getattr(self.client, 'account_uid', '') or '') == low:
+            if str(getattr(self.client, "account_uid", "") or "") == low:
                 return True
         except Exception:
             pass
         own = self._own_login()
         return bool(own and low == str(own).lower())
 
-    def _own_login(self) -> Optional[str]:
+    def _own_login(self) -> str | None:
         """
         Логин текущего аккаунта (кэшируется).
 
@@ -374,23 +388,17 @@ class LinkResolver:
         из владельцев собственных плейлистов (users_playlists_list) — если
         клиент умеет users(), сначала пробуем его.
         """
-        cached = getattr(self, '_own_login_cache', None)
+        cached = getattr(self, "_own_login_cache", None)
         if cached is not None:
             return cached or None
-        login = ''
-        try:
-            uid = getattr(self.client, 'account_uid', None)
-            if uid is not None and hasattr(self.client, 'users'):
-                users = self.client.users([uid]) or []
-                if users:
-                    login = str(getattr(users[0], 'login', '') or '')
-        except Exception as e:
-            logger.debug(f"Логин аккаунта через users() не получен: {e}")
+        login = ""
+        # У Client нет метода users() (проверено по справочнику yandex-music),
+        # поэтому логин берётся из владельцев собственных плейлистов.
         if not login:
             try:
-                for p in (self.client.users_playlists_list() or []):
-                    owner = getattr(p, 'owner', None)
-                    owner_login = str(getattr(owner, 'login', '') or '')
+                for p in self.client.users_playlists_list() or []:
+                    owner = getattr(p, "owner", None)
+                    owner_login = str(getattr(owner, "login", "") or "")
                     if owner_login:
                         login = owner_login
                         break
@@ -417,16 +425,18 @@ class LinkResolver:
             try:
                 my_playlists = self.client.users_playlists_list() or []
                 for p in my_playlists:
-                    kind = str(getattr(p, 'kind', ''))
-                    title = str(getattr(p, 'title', ''))
-                    # У Playlist нет .uuid — полный UUID хранится в playlist_uuid
-                    uuid_attr = str(getattr(p, 'playlist_uuid', '') or '')
-                    if (kind == str(playlist_id)
-                            or uuid_attr.lower() == str(playlist_id).lower()
-                            or playlist_id in title):
-                        owner = getattr(getattr(p, 'owner', None), 'login', None) \
-                            or getattr(getattr(p, 'owner', None), 'uid', None) \
-                            or getattr(p, 'owner_id', '') or 0
+                    kind = str(getattr(p, "kind", ""))
+                    # У Playlist нет .uuid — полный UUID хранится в playlist_uuid.
+                    # Совпадение проверяем только по идентификаторам: поиск UUID
+                    # подстрокой в названии давал ложные срабатывания.
+                    uuid_attr = str(getattr(p, "playlist_uuid", "") or "")
+                    if kind == str(playlist_id) or uuid_attr.lower() == str(playlist_id).lower():
+                        owner = (
+                            getattr(getattr(p, "owner", None), "login", None)
+                            or getattr(getattr(p, "owner", None), "uid", None)
+                            or getattr(p, "owner_id", "")
+                            or 0
+                        )
                         return self.client.users_playlists(kind, owner)
             except Exception:
                 pass
@@ -440,7 +450,7 @@ class LinkResolver:
 
         raise ResolveError(f"Плейлист не найден: {playlist_id}")
 
-    def _resolve_liked_playlist(self, owner: Optional[str] = None) -> LikedPlaylist:
+    def _resolve_liked_playlist(self, owner: str | None = None) -> LikedPlaylist:
         """
         Разрешает плейлист «Мне нравится».
 
@@ -470,26 +480,25 @@ class LinkResolver:
             raise ResolveError(f"Ошибка при получении избранных треков: {e}") from e
 
         # yandex-music 3.x: TracksList с .tracks; старые версии/мок-клиенты: .list
-        short_tracks = list(getattr(likes, 'tracks', None)
-                            or getattr(likes, 'list', None)
-                            or [])
+        short_tracks = list(getattr(likes, "tracks", None) or getattr(likes, "list", None) or [])
         if not short_tracks:
-            raise ResolveError('Нет избранных треков')
+            raise ResolveError("Нет избранных треков")
 
         full_tracks: list = []
-        ids = [str(getattr(t, 'track_id', None) or t.id) for t in short_tracks]
+        ids = [str(getattr(t, "track_id", None) or t.id) for t in short_tracks]
         for i in range(0, len(ids), 50):
             try:
-                full_tracks.extend(self.client.tracks(ids[i:i + 50]) or [])
+                full_tracks.extend(self.client.tracks(ids[i : i + 50]) or [])
             except Exception as e:
                 logger.debug(f"Пакет треков не догружен ({e}), оставляем краткие")
-                full_tracks.extend(short_tracks[i:i + 50])
+                full_tracks.extend(short_tracks[i : i + 50])
 
         return LikedPlaylist(full_tracks)
 
     def _resolve_playlist_html(self, playlist_id: str) -> Any:
         """Разрешает плейлист через HTML (крайний fallback, если API не сработал)."""
         import json
+
         import requests
 
         url = f"https://music.yandex.ru/playlists/{playlist_id}"
@@ -500,14 +509,14 @@ class LinkResolver:
 
             html = response.text
 
-            match = re.search(r'window\.__INITIAL_STATE__\s*=\s*({.*?});', html, re.DOTALL)
+            match = re.search(r"window\.__INITIAL_STATE__\s*=\s*({.*?});", html, re.DOTALL)
             if match:
                 data = json.loads(match.group(1))
                 playlist_data = self._find_playlist_in_state(data)
                 if playlist_data:
-                    owner = playlist_data.get('owner', {})
-                    owner_login = owner.get('login') or owner.get('uid')
-                    kind = playlist_data.get('kind') or playlist_data.get('id')
+                    owner = playlist_data.get("owner", {})
+                    owner_login = owner.get("login") or owner.get("uid")
+                    kind = playlist_data.get("kind") or playlist_data.get("id")
 
                     if owner_login and kind:
                         return self.client.users_playlists(str(kind), str(owner_login))
@@ -519,15 +528,15 @@ class LinkResolver:
         except Exception as e:
             raise ResolveError(f"Ошибка при HTML-загрузке плейлиста {playlist_id}: {e}") from e
 
-    def _find_playlist_in_state(self, obj: Any, depth: int = 0) -> Optional[dict]:
+    def _find_playlist_in_state(self, obj: Any, depth: int = 0) -> dict | None:
         """Рекурсивно ищет данные плейлиста в INITIAL_STATE."""
         if depth > 10:
             return None
 
         if isinstance(obj, dict):
-            if 'playlist' in obj and isinstance(obj['playlist'], dict):
-                p = obj['playlist']
-                if 'kind' in p and 'owner' in p:
+            if "playlist" in obj and isinstance(obj["playlist"], dict):
+                p = obj["playlist"]
+                if "kind" in p and "owner" in p:
                     return p
 
             for value in obj.values():

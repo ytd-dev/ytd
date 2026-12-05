@@ -354,7 +354,9 @@ def test_liked_keyword_in_url(resolver: LinkResolver, fake_client: FakeClient) -
 
 
 def test_liked_for_self_owner(resolver: LinkResolver, fake_client: FakeClient) -> None:
-    fake_client.responses["users"] = [make_user(777, "mylogin")]
+    # У Client нет users() — логин своего аккаунта берётся из владельцев
+    # собственных плейлистов (users_playlists_list).
+    fake_client.responses["users_playlists_list"] = [make_playlist()]
     fake_client.responses["users_likes_tracks"] = make_tracks_list([make_track_short("11", "1")])
     fake_client.responses["tracks"] = lambda ids: [make_track(track_id=i) for i in ids]
 

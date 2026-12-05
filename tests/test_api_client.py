@@ -17,8 +17,7 @@ from yandex_music.utils.request import Request
 
 import ymd.api.client as api_client
 from ymd.api.client import (
-    InsecureRequest,
-    _install_retry_wrapper,
+    ConfiguredRequest,
     _save_token_to_user_env,
     get_token_via_device_flow,
     init_client,
@@ -79,19 +78,21 @@ def test_init_client_without_proxy_leaves_proxies_none(spy_client: type[SpyClien
     assert init_client(token="t").request.proxies is None
 
 
-def test_no_check_certificate_uses_insecure_request(spy_client: type[SpyClient]) -> None:
+def test_no_check_certificate_disables_verify(spy_client: type[SpyClient]) -> None:
     client = init_client(token="t", no_check_certificate=True)
-    assert isinstance(client.request, InsecureRequest)
+    assert isinstance(client.request, ConfiguredRequest)
+    assert client.request.verify is False
 
 
-def test_default_request_is_not_insecure(spy_client: type[SpyClient]) -> None:
+def test_default_request_verifies_certificates(spy_client: type[SpyClient]) -> None:
     client = init_client(token="t")
-    assert type(client.request) is Request
+    assert type(client.request) is ConfiguredRequest
+    assert client.request.verify is True
 
 
 def test_insecure_request_forces_verify_false(http: dict[str, Any]) -> None:
-    """InsecureRequest передаёт verify=False в requests, даже если вызывающий просил verify=True."""
-    request = make_request(InsecureRequest)
+    """ConfiguredRequest(verify=False) передаёт verify=False в requests, даже если просили verify=True."""
+    request = make_request(ConfiguredRequest, verify=False)
 
     request.get("https://api.example.com/x", timeout=1, verify=True)
 
@@ -99,7 +100,7 @@ def test_insecure_request_forces_verify_false(http: dict[str, Any]) -> None:
 
 
 def test_secure_request_does_not_disable_verify(http: dict[str, Any]) -> None:
-    request = make_request()
+    request = make_request(ConfiguredRequest)
 
     request.get("https://api.example.com/x", timeout=1)
 
@@ -138,24 +139,54 @@ def test_network_failure_becomes_authentication_error(monkeypatch: pytest.Monkey
 
 
 # --------------------------------------------------------------------------- #
-#  Повторы запросов (_install_retry_wrapper)
+#  Повторы запросов (ConfiguredRequest._request_wrapper)
 # --------------------------------------------------------------------------- #
 
 
 class FlakyRequest(Request):
-    """Request, бросает первые `failures` вызовов, потом возвращает b'ok'."""
+    """Request, бросает первые ``failures`` вызовов, потом возвращает b'ok'."""
 
-    def __init__(self, exception: BaseException, failures: int = 1) -> None:
-        super().__init__(timeout=1)
+    def __init__(
+        self,
+        exception: BaseException | None = None,
+        failures: int = 0,
+        timeout: int = 1,
+        proxy_url: str | None = None,
+    ) -> None:
+        super().__init__(timeout=timeout, proxy_url=proxy_url)
         self.exception = exception
         self.failures = failures
         self.calls = 0
 
     def _request_wrapper(self, *args: Any, **kwargs: Any) -> bytes:
         self.calls += 1
-        if self.calls <= self.failures:
+        if self.exception is not None and self.calls <= self.failures:
             raise self.exception
         return b"ok"
+
+
+class RetryingRequest(ConfiguredRequest, FlakyRequest):
+    """Ретраи ConfiguredRequest сверху, «сбойный» уровень FlakyRequest снизу."""
+
+    def __init__(
+        self,
+        exception: BaseException,
+        failures: int = 1,
+        tries: int = 5,
+        retry_delay: float = 0,
+    ) -> None:
+        super().__init__(timeout=1, tries=tries, retry_delay=retry_delay)
+        self.exception = exception
+        self.failures = failures
+
+
+def flaky_request(
+    exception: BaseException,
+    failures: int = 1,
+    tries: int = 5,
+    retry_delay: float = 0,
+) -> RetryingRequest:
+    return RetryingRequest(exception, failures=failures, tries=tries, retry_delay=retry_delay)
 
 
 @pytest.mark.parametrize(
@@ -167,16 +198,16 @@ class FlakyRequest(Request):
     ],
 )
 def test_transient_errors_are_retried(_no_sleep: list[float], exception: BaseException) -> None:
-    request = FlakyRequest(exception, failures=2)
-    _install_retry_wrapper(request, tries=5, retry_delay=1)
+    request = flaky_request(exception, failures=2, tries=5, retry_delay=1)
 
     assert request._request_wrapper("get", "https://x") == b"ok"
     assert request.calls == 3
 
 
 def test_retry_sleeps_between_attempts(_no_sleep: list[float]) -> None:
-    request = FlakyRequest(yandex_music.exceptions.NetworkError("x"), failures=3)
-    _install_retry_wrapper(request, tries=10, retry_delay=2.5)
+    request = flaky_request(
+        yandex_music.exceptions.NetworkError("x"), failures=3, tries=10, retry_delay=2.5
+    )
 
     request._request_wrapper("get", "https://x")
 
@@ -184,8 +215,9 @@ def test_retry_sleeps_between_attempts(_no_sleep: list[float]) -> None:
 
 
 def test_retries_stop_at_tries(_no_sleep: list[float]) -> None:
-    request = FlakyRequest(yandex_music.exceptions.NetworkError("x"), failures=10)
-    _install_retry_wrapper(request, tries=3, retry_delay=0)
+    request = flaky_request(
+        yandex_music.exceptions.NetworkError("x"), failures=10, tries=3, retry_delay=0
+    )
 
     with pytest.raises(yandex_music.exceptions.NetworkError):
         request._request_wrapper("get", "https://x")
@@ -194,8 +226,9 @@ def test_retries_stop_at_tries(_no_sleep: list[float]) -> None:
 
 
 def test_tries_zero_means_unlimited(_no_sleep: list[float]) -> None:
-    request = FlakyRequest(yandex_music.exceptions.NetworkError("x"), failures=50)
-    _install_retry_wrapper(request, tries=0, retry_delay=0)
+    request = flaky_request(
+        yandex_music.exceptions.NetworkError("x"), failures=50, tries=0, retry_delay=0
+    )
 
     assert request._request_wrapper("get", "https://x") == b"ok"
     assert request.calls == 51
@@ -210,8 +243,7 @@ def test_tries_zero_means_unlimited(_no_sleep: list[float]) -> None:
     ],
 )
 def test_permanent_errors_are_not_retried(_no_sleep: list[float], exception: BaseException) -> None:
-    request = FlakyRequest(exception, failures=1)
-    _install_retry_wrapper(request, tries=5, retry_delay=0)
+    request = flaky_request(exception, failures=1, tries=5, retry_delay=0)
 
     with pytest.raises(type(exception)):
         request._request_wrapper("get", "https://x")
@@ -221,7 +253,7 @@ def test_permanent_errors_are_not_retried(_no_sleep: list[float], exception: Bas
 
 # --------------------------------------------------------------------------- #
 #  Как HTTP-статусы и сетевые сбои превращаются в исключения (yandex_music)
-#  От этого зависит корректность ретраев в _install_retry_wrapper.
+#  От этого зависит корректность ретраев в ConfiguredRequest.
 # --------------------------------------------------------------------------- #
 
 
@@ -305,8 +337,7 @@ def test_connection_error_becomes_network_error_and_is_retried(
     import requests
 
     http["raise"] = requests.exceptions.ConnectionError("dns")
-    request = make_request()
-    _install_retry_wrapper(request, tries=2, retry_delay=0)
+    request = make_request(ConfiguredRequest, tries=2, retry_delay=0)
 
     with pytest.raises(yandex_music.exceptions.NetworkError):
         request._request_wrapper("get", "https://api.example.com/x", timeout=1)
@@ -320,8 +351,7 @@ def test_timeout_becomes_timed_out_error_and_is_retried(
     import requests
 
     http["raise"] = requests.exceptions.ReadTimeout("slow")
-    request = make_request()
-    _install_retry_wrapper(request, tries=3, retry_delay=0)
+    request = make_request(ConfiguredRequest, tries=3, retry_delay=0)
 
     with pytest.raises(yandex_music.exceptions.TimedOutError):
         request._request_wrapper("get", "https://api.example.com/x", timeout=1)
@@ -335,8 +365,7 @@ def test_429_then_success_retries_until_ok(http: dict[str, Any], _no_sleep: list
         FakeResponse(500, b"{}"),
         FakeResponse(200, b'{"result": {}}'),
     ]
-    request = make_request()
-    _install_retry_wrapper(request, tries=5, retry_delay=0)
+    request = make_request(ConfiguredRequest, tries=5, retry_delay=0)
 
     assert (
         request._request_wrapper("get", "https://api.example.com/x", timeout=1) == b'{"result": {}}'
@@ -345,9 +374,8 @@ def test_429_then_success_retries_until_ok(http: dict[str, Any], _no_sleep: list
 
 
 def test_insecure_request_passes_verify_false_through_retries(http: dict[str, Any]) -> None:
-    """verify=False от --no-check-certificate доходит до requests даже под обёрткой ретраев."""
-    request = make_request(InsecureRequest)
-    _install_retry_wrapper(request, tries=2, retry_delay=0)
+    """verify=False от --no-check-certificate доходит до requests даже под ретраями."""
+    request = make_request(ConfiguredRequest, verify=False, tries=2, retry_delay=0)
 
     request._request_wrapper("get", "https://api.example.com/x", timeout=1, verify=True)
 
@@ -465,13 +493,10 @@ def test_device_flow_returns_token_and_saves_it(
     assert "device-token-1234567890" not in out
 
 
-def test_device_flow_ignores_proxy_and_timeout(
+def test_device_flow_without_request_creates_plain_client(
     device_client: type[FakeDeviceClient], fake_home: Path
 ) -> None:
-    """
-    ФАКТЧЕСКОЕ поведение (баг A1 в REVIEW.md): Device Flow создаёт Client() без
-    аргументов, поэтому --proxy / --timeout / --no-check-certificate на него не влияют.
-    """
+    """Без request (вызов напрямую) Client создаётся по-прежнему без аргументов."""
     get_token_via_device_flow()
 
     created = device_client.instances[0]
@@ -501,11 +526,34 @@ def test_device_flow_failure_becomes_authentication_error(monkeypatch: pytest.Mo
 def test_init_client_without_token_falls_back_to_device_flow(
     spy_client: type[SpyClient], monkeypatch: pytest.MonkeyPatch, fake_home: Path
 ) -> None:
-    monkeypatch.setattr(api_client, "get_token_via_device_flow", lambda: "flow-token")
+    seen: list[Any] = []
 
-    client = init_client(token=None)
+    def fake_flow(request: Any = None) -> str:
+        seen.append(request)
+        return "flow-token"
+
+    monkeypatch.setattr(api_client, "get_token_via_device_flow", fake_flow)
+
+    client = init_client(token=None, timeout=9, proxy_url="http://proxy:3128")
 
     assert client.token == "flow-token"
+    # Device Flow получает тот же Request: --proxy/--timeout/--tries/
+    # --no-check-certificate действуют и на этапе авторизации (баг A1).
+    assert isinstance(seen[0], ConfiguredRequest)
+    assert seen[0]._timeout == 9
+    assert seen[0].proxies == {"http": "http://proxy:3128", "https": "http://proxy:3128"}
+
+
+def test_device_flow_receives_request(
+    device_client: type[FakeDeviceClient], fake_home: Path
+) -> None:
+    """get_token_via_device_flow(request=...) прокидывает его в Client (баг A1)."""
+    request = ConfiguredRequest(timeout=3, proxy_url="socks5://127.0.0.1:1080", tries=4)
+
+    get_token_via_device_flow(request=request)
+
+    created = device_client.instances[0]
+    assert created.kwargs["request"] is request
 
 
 def test_fake_request_records_calls() -> None:

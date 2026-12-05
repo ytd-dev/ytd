@@ -10,8 +10,8 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Optional, Sequence, Tuple
 
 from ymd import __version__
 from ymd.config import (
@@ -73,14 +73,13 @@ def _quality_arg(value: str) -> int:
 def _cover_resolution_arg(value: str) -> str:
     """Parse --cover-resolution: 'original' or a number of at least 100 pixels."""
     raw = str(value).strip()
-    if raw.lower() in ('original', 'orig'):
-        return 'original'
+    if raw.lower() in ("original", "orig"):
+        return "original"
     try:
         number = int(raw)
     except ValueError:
         raise argparse.ArgumentTypeError(
-            "cover resolution must be 'original' or a number not smaller "
-            f"than 100 (got '{value}')"
+            f"cover resolution must be 'original' or a number not smaller than 100 (got '{value}')"
         ) from None
     if number < 100:
         raise argparse.ArgumentTypeError(
@@ -132,7 +131,7 @@ def create_parser() -> argparse.ArgumentParser:
             "device flow (OAuth) is started (the received token is then stored\n"
             "in ~/.ymd/.env automatically).\n"
             "\n"
-            "MP3 conversion requires FFmpeg (ffprobe for re-checking bitrates)."
+            "MP3 conversion requires FFmpeg; --recheck reads bitrates with mutagen."
         ),
     )
 
@@ -149,12 +148,26 @@ def create_parser() -> argparse.ArgumentParser:
     sources.add_argument(
         "--url", help="link to a track, album, artist or playlist on music.yandex.ru"
     )
-    sources.add_argument("--track-id", dest="track_id", help="track ID to download")
-    sources.add_argument("--album-id", dest="album_id", help="album ID to download")
+    sources.add_argument(
+        "--track-id",
+        dest="track_id",
+        type=_positive_int,
+        metavar="ID",
+        help="numeric track ID to download (positive integer)",
+    )
+    sources.add_argument(
+        "--album-id",
+        dest="album_id",
+        type=_positive_int,
+        metavar="ID",
+        help="numeric album ID to download (positive integer)",
+    )
     sources.add_argument(
         "--artist-id",
         dest="artist_id",
-        help="all discography of the artist with this ID",
+        type=_positive_int,
+        metavar="ID",
+        help="all discography of the artist with this numeric ID (positive integer)",
     )
     sources.add_argument(
         "--playlist-id",
@@ -167,7 +180,7 @@ def create_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "scan --dir for MP3 files and write a report of their real bitrates "
-            "(ffprobe); can be used on its own, without a source"
+            "(read with mutagen); can be used on its own, without a source"
         ),
     )
 
@@ -221,13 +234,18 @@ def create_parser() -> argparse.ArgumentParser:
         type=_compatibility_level_arg,
         default=0,
         metavar="{0,1}",
-        help=("level 1: never request FLAC (neither with quality 2 nor with "
-              "192/256/320) and write ID3v2.3 instead of v2.4 (default: 0)"),
+        help=(
+            "level 1: never request FLAC (neither with quality 2 nor with "
+            "192/256/320) and write ID3v2.3 instead of v2.4 (default: 0)"
+        ),
     )
     group.add_argument(
         "--overwrite",
         action="store_true",
-        help="download a file even when the target path already exists",
+        help=(
+            "download a file even when the target path already exists "
+            "(ignored for tracks matched by --skip-existing, which wins)"
+        ),
     )
     group.add_argument(
         "--skip-existing",
@@ -235,7 +253,7 @@ def create_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "scan the output directory before downloading and skip every track "
-            "whose file name is already there"
+            "whose file name is already there (takes precedence over --overwrite)"
         ),
     )
     group.add_argument(
@@ -257,7 +275,10 @@ def create_parser() -> argparse.ArgumentParser:
         "--save-unavailable",
         dest="save_unavailable",
         action="store_true",
-        help="write 'unavailable_tracks_TIMESTAMP.txt' listing the skipped tracks",
+        help=(
+            "write 'unavailable_tracks_TIMESTAMP.txt' listing the skipped tracks "
+            "(with --list-only the report is built from the found tracks)"
+        ),
     )
     group.add_argument(
         "--stick-to-artist",
@@ -382,7 +403,7 @@ def create_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _load_env_token() -> Optional[str]:
+def _load_env_token() -> str | None:
     """Search YANDEX_MUSIC_TOKEN in a local .env or in the global ~/.ymd/.env.
 
     Files are read with the standard library only (no python-dotenv):
@@ -399,8 +420,8 @@ def _load_env_token() -> Optional[str]:
             try:
                 # utf-8-sig: файл, созданный Блокнотом или PowerShell, может быть
                 # с BOM — без его снятия первая строка не распознаётся как ключ
-                for line in env_path.read_text(encoding="utf-8-sig").splitlines():
-                    line = line.strip()
+                for raw in env_path.read_text(encoding="utf-8-sig").splitlines():
+                    line = raw.strip()
                     if not line or line.startswith("#"):
                         continue
                     if line.startswith("YANDEX_MUSIC_TOKEN="):
@@ -414,8 +435,8 @@ def _load_env_token() -> Optional[str]:
 
 
 def parse_args(
-    argv: Optional[Sequence[str]] = None,
-) -> Tuple[argparse.ArgumentParser, AppConfig]:
+    argv: Sequence[str] | None = None,
+) -> tuple[argparse.ArgumentParser, AppConfig]:
     """Parse ``argv`` and return the parser together with an :class:`AppConfig`.
 
     The source arguments stay optional here so that ``--recheck`` alone and

@@ -29,7 +29,7 @@ from factories import (
     make_track_short,
     mp3_bytes,
 )
-from yandex_music import Track, TrackShort
+from yandex_music import Track
 from yandex_music.exceptions import NetworkError
 
 from ymd.config import AppConfig
@@ -43,7 +43,7 @@ from ymd.core.downloader import (
     build_track_numbers,
     save_tracks_list,
 )
-from ymd.exceptions import DownloadError
+from ymd.exceptions import ConversionError, DownloadError
 from ymd.metadata.covers import CoverDownloader
 from ymd.metadata.lyrics import LyricsDownloader
 
@@ -118,17 +118,16 @@ def test_expand_keeps_full_tracks_without_requests(
 def test_expand_uses_embedded_track_without_requests(
     downloader: TrackDownloader, dl_client: FakeClient
 ) -> None:
-    """РЕГРЕССИЯ: если у всех коротких записей есть встроенный .track, догрузка
-    не нужна, но ранний `return tracks` пропускает подстановку — остаются TrackShort.
+    """Если у короткой записи есть встроенный .track, он подставляется без запроса.
 
-    Следствие: у файлов из плейлиста теряются duration_ms, cover_uri, lyrics_info
-    (обложки и тексты не скачиваются), хотя полные данные уже были в ответе API.
+    Раньше здесь был ранний `return tracks`: трек оставался TrackShort, и у
+    файлов из плейлиста терялись duration_ms, cover_uri, lyrics_info (§1.1).
     """
     full = make_track(track_id="555")
     short = make_track_short("555", "999", track=full)
     result = downloader.expand_short_tracks([short])
     assert dl_client.call_count("tracks") == 0
-    assert isinstance(result[0], TrackShort) and result[0].track is full
+    assert result[0] is full
 
 
 def test_expand_embedded_track_used_when_mixed(
@@ -160,19 +159,20 @@ def test_expand_requests_batches_of_50(downloader: TrackDownloader, dl_client: F
     assert first[0] == "1000:2000"
 
 
-def test_expand_maps_by_full_track_id_current_behavior(
+def test_expand_maps_short_to_full_by_numeric_id(
     downloader: TrackDownloader, dl_client: FakeClient
 ) -> None:
-    """РЕГРЕССИЯ на §1.1: сопоставление по str(Track.id) не совпадает с ключом 'id:album_id'.
+    """§1.1 исправлен: TrackShort.track_id == '1000:2000', а Track.id == '1000'.
 
-    API принимает 'id:album_id', но словарь построен по str(full.id) == '1000',
-    а поиск идёт по '1000:2000' → трек остаётся коротким (потеря duration_ms,
-    cover_uri, lyrics_info, альбомов).
+    Ключи сопоставляются по числовой части ID, поэтому пакетный client.tracks()
+    реально подменяет короткую запись полноценной (duration_ms, cover_uri,
+    lyrics_info, альбомы).
     """
     short = make_track_short("1000", "2000")
     dl_client.responses["tracks"] = [make_track(track_id="1000")]
     result = downloader.expand_short_tracks([short])
-    assert isinstance(result[0], TrackShort)
+    assert isinstance(result[0], Track)
+    assert result[0].id == "1000"
     assert dl_client.call_count("tracks") == 1
 
 
@@ -343,13 +343,30 @@ def test_download_track_write_error_removes_part(
     assert not list(out_dir.glob("*.part"))
 
 
-def test_download_track_keyboard_interrupt_leaves_part(
+def test_download_track_conversion_error_is_track_error(
     downloader: TrackDownloader, out_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """РЕГРЕССИЯ на §1.3: Ctrl+C во время записи не убирает .part.
+    """ConversionError из конвертера — ошибка одного трека, а не всего запуска."""
 
-    except OSError не перехватывает KeyboardInterrupt, поэтому файл-заметка
-    остаётся в каталоге (AGENTS.md требует удаления и .part, и недописанного файла).
+    def boom(*_a: Any, **_k: Any) -> Path:
+        raise ConversionError("Не удалось завершить конвертацию")
+
+    monkeypatch.setattr(downloader.converter, "convert", boom)
+
+    result = downloader.download_track(make_track(title="NoFFmpeg"), index=1, total=1)
+
+    assert result.status == STATUS_ERROR
+    assert "конвертацию" in result.message
+    assert list(out_dir.iterdir()) == []
+
+
+def test_download_track_keyboard_interrupt_removes_part(
+    downloader: TrackDownloader, out_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """§1.3 исправлен: Ctrl+C во время записи убирает и .part, и недописанный файл.
+
+    Иначе следующий запуск принял бы мусор за скачанный трек (--skip-existing,
+    --recheck, плееры).
     """
     real_write_bytes = Path.write_bytes
 
@@ -362,7 +379,9 @@ def test_download_track_keyboard_interrupt_leaves_part(
     with pytest.raises(KeyboardInterrupt):
         downloader.download_track(make_track(title="Interrupted"), index=1, total=1)
 
-    assert list(out_dir.glob("*.part")) == [out_dir / "Artist One - Interrupted.mp3.part"]
+    assert list(out_dir.glob("*.part")) == []
+    assert list(out_dir.glob("*.mp3")) == []
+    assert list(out_dir.iterdir()) == []
 
 
 # --------------------------------------------------------------------------- #

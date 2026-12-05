@@ -553,11 +553,18 @@ def test_flac_picture_not_duplicated_on_retag(tmp_path: Path) -> None:
     assert audio["lyrics"] == ["два"]
 
 
-def test_flac_non_flac_file_is_skipped(tmp_path: Path) -> None:
+def test_flac_non_flac_file_raises_tag_error(tmp_path: Path) -> None:
+    """Файл, который не читается как FLAC (битый/неудачный ремукс) — TagError.
+
+    Прежний молчаливый `return` означал «теги записаны»: пользователь получал
+    чистый файл без предупреждения.
+    """
     path = write_bytes(tmp_path / "a.flac", b"garbage")
 
-    TagWriter().write_tags(path, tagged_track())  # warning, без TagError
+    with pytest.raises(TagError) as exc:
+        TagWriter().write_tags(path, tagged_track())
 
+    assert "не читается как FLAC" in str(exc.value)
     assert path.read_bytes() == b"garbage"
 
 
