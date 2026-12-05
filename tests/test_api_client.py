@@ -1,0 +1,515 @@
+"""
+Тесты слоя API (ymd/api/client.py): ретраи, таймауты, прокси, сохранение токена.
+
+Сеть исключена: requests заблокирован в conftest, класс Client подменяется.
+Тесты фиксируют ФАКТИЧЕСКОЕ поведение (см. REVIEW.md A1/A2).
+"""
+
+import os
+import stat
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yandex_music.exceptions
+from factories import FakeRequest
+from yandex_music.utils.request import Request
+
+import ymd.api.client as api_client
+from ymd.api.client import (
+    InsecureRequest,
+    _install_retry_wrapper,
+    _save_token_to_user_env,
+    get_token_via_device_flow,
+    init_client,
+)
+from ymd.exceptions import AuthenticationError
+
+# --------------------------------------------------------------------------- #
+#  init_client: как конфигурация доходит до Request
+# --------------------------------------------------------------------------- #
+
+
+class SpyClient:
+    """Замена yandex_music.Client: фиксирует аргументы и не ходит в сеть."""
+
+    last: "SpyClient | None" = None
+
+    def __init__(self, token: str | None = None, request: Any = None, **kwargs: Any) -> None:
+        self.token = token
+        self.request = request
+        self.kwargs = kwargs
+        self.inited = False
+        SpyClient.last = self
+
+    def init(self) -> "SpyClient":
+        self.inited = True
+        return self
+
+
+@pytest.fixture(autouse=True)
+def _no_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """time.sleep в модуле client пишется в список вместо реальной паузы."""
+    slept: list[float] = []
+
+    def record(seconds: float) -> None:
+        slept.append(seconds)
+
+    monkeypatch.setattr(api_client.time, "sleep", record)
+    return slept
+
+
+@pytest.fixture
+def spy_client(monkeypatch: pytest.MonkeyPatch) -> type[SpyClient]:
+    SpyClient.last = None
+    monkeypatch.setattr(api_client, "Client", SpyClient)
+    return SpyClient
+
+
+def test_init_client_passes_timeout_and_proxy(spy_client: type[SpyClient]) -> None:
+    client = init_client(token="t", timeout=7, proxy_url="http://127.0.0.1:8080")
+
+    request = client.request
+    assert request._timeout == 7
+    assert request.proxies == {"http": "http://127.0.0.1:8080", "https": "http://127.0.0.1:8080"}
+    assert spy_client.last is not None and spy_client.last.inited
+
+
+def test_init_client_without_proxy_leaves_proxies_none(spy_client: type[SpyClient]) -> None:
+    assert init_client(token="t").request.proxies is None
+
+
+def test_no_check_certificate_uses_insecure_request(spy_client: type[SpyClient]) -> None:
+    client = init_client(token="t", no_check_certificate=True)
+    assert isinstance(client.request, InsecureRequest)
+
+
+def test_default_request_is_not_insecure(spy_client: type[SpyClient]) -> None:
+    client = init_client(token="t")
+    assert type(client.request) is Request
+
+
+def test_insecure_request_forces_verify_false(http: dict[str, Any]) -> None:
+    """InsecureRequest передаёт verify=False в requests, даже если вызывающий просил verify=True."""
+    request = make_request(InsecureRequest)
+
+    request.get("https://api.example.com/x", timeout=1, verify=True)
+
+    assert http["calls"][0][1]["verify"] is False
+
+
+def test_secure_request_does_not_disable_verify(http: dict[str, Any]) -> None:
+    request = make_request()
+
+    request.get("https://api.example.com/x", timeout=1)
+
+    assert "verify" not in http["calls"][0][1]
+
+
+def test_token_is_passed_to_client(spy_client: type[SpyClient]) -> None:
+    init_client(token="secret-token")
+    assert spy_client.last is not None and spy_client.last.token == "secret-token"
+
+
+def test_unauthorized_becomes_authentication_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Boom(SpyClient):
+        def init(self) -> "Boom":
+            raise yandex_music.exceptions.UnauthorizedError("401")
+
+    monkeypatch.setattr(api_client, "Client", Boom)
+
+    with pytest.raises(AuthenticationError) as exc:
+        init_client(token="bad")
+
+    assert "токен недействителен" in str(exc.value)
+
+
+def test_network_failure_becomes_authentication_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Boom(SpyClient):
+        def init(self) -> "Boom":
+            raise yandex_music.exceptions.NetworkError("сервер недоступен")
+
+    monkeypatch.setattr(api_client, "Client", Boom)
+
+    with pytest.raises(AuthenticationError) as exc:
+        init_client(token="t")
+
+    assert "Ошибка при инициализации клиента" in str(exc.value)
+
+
+# --------------------------------------------------------------------------- #
+#  Повторы запросов (_install_retry_wrapper)
+# --------------------------------------------------------------------------- #
+
+
+class FlakyRequest(Request):
+    """Request, бросает первые `failures` вызовов, потом возвращает b'ok'."""
+
+    def __init__(self, exception: BaseException, failures: int = 1) -> None:
+        super().__init__(timeout=1)
+        self.exception = exception
+        self.failures = failures
+        self.calls = 0
+
+    def _request_wrapper(self, *args: Any, **kwargs: Any) -> bytes:
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise self.exception
+        return b"ok"
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [
+        yandex_music.exceptions.NetworkError("network"),
+        yandex_music.exceptions.TimedOutError(),
+        yandex_music.exceptions.NetworkError("Bad Gateway"),
+    ],
+)
+def test_transient_errors_are_retried(_no_sleep: list[float], exception: BaseException) -> None:
+    request = FlakyRequest(exception, failures=2)
+    _install_retry_wrapper(request, tries=5, retry_delay=1)
+
+    assert request._request_wrapper("get", "https://x") == b"ok"
+    assert request.calls == 3
+
+
+def test_retry_sleeps_between_attempts(_no_sleep: list[float]) -> None:
+    request = FlakyRequest(yandex_music.exceptions.NetworkError("x"), failures=3)
+    _install_retry_wrapper(request, tries=10, retry_delay=2.5)
+
+    request._request_wrapper("get", "https://x")
+
+    assert _no_sleep == [2.5, 2.5, 2.5]
+
+
+def test_retries_stop_at_tries(_no_sleep: list[float]) -> None:
+    request = FlakyRequest(yandex_music.exceptions.NetworkError("x"), failures=10)
+    _install_retry_wrapper(request, tries=3, retry_delay=0)
+
+    with pytest.raises(yandex_music.exceptions.NetworkError):
+        request._request_wrapper("get", "https://x")
+
+    assert request.calls == 3
+
+
+def test_tries_zero_means_unlimited(_no_sleep: list[float]) -> None:
+    request = FlakyRequest(yandex_music.exceptions.NetworkError("x"), failures=50)
+    _install_retry_wrapper(request, tries=0, retry_delay=0)
+
+    assert request._request_wrapper("get", "https://x") == b"ok"
+    assert request.calls == 51
+
+
+@pytest.mark.parametrize(
+    "exception",
+    [
+        yandex_music.exceptions.NotFoundError("404"),
+        yandex_music.exceptions.BadRequestError("400"),
+        yandex_music.exceptions.UnauthorizedError("401"),
+    ],
+)
+def test_permanent_errors_are_not_retried(_no_sleep: list[float], exception: BaseException) -> None:
+    request = FlakyRequest(exception, failures=1)
+    _install_retry_wrapper(request, tries=5, retry_delay=0)
+
+    with pytest.raises(type(exception)):
+        request._request_wrapper("get", "https://x")
+
+    assert request.calls == 1
+
+
+# --------------------------------------------------------------------------- #
+#  Как HTTP-статусы и сетевые сбои превращаются в исключения (yandex_music)
+#  От этого зависит корректность ретраев в _install_retry_wrapper.
+# --------------------------------------------------------------------------- #
+
+
+class FakeResponse:
+    def __init__(self, status_code: int, content: bytes = b"{}") -> None:
+        self.status_code = status_code
+        self.content = content
+
+
+def make_request(cls: type[Request] = Request, **kwargs: Any) -> Request:
+    """Request с привязанным Client — как это делает Client(token, request=...) в проде."""
+    from yandex_music import Client
+
+    kwargs.setdefault("timeout", 1)
+    request = cls(**kwargs)
+    Client(token="test-token", request=request)
+    return request
+
+
+@pytest.fixture
+def http(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Подменяет requests.request: пишет вызовы в box['calls'], отдаёт box['result']."""
+    import requests
+
+    box: dict[str, Any] = {
+        "calls": [],
+        "result": FakeResponse(200, b'{"result": {}}'),
+        "raise": None,
+    }
+
+    def fake_request(*args: Any, **kwargs: Any) -> Any:
+        box["calls"].append((args, kwargs))
+        if box["raise"] is not None:
+            raise box["raise"]
+        outcome = box["result"]
+        if isinstance(outcome, list):
+            index = len(box["calls"]) - 1
+            outcome = outcome[index] if index < len(outcome) else outcome[-1]
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(requests, "request", fake_request)
+    return box
+
+
+@pytest.mark.parametrize("status", [429, 500, 502, 503])
+def test_retryable_http_statuses_raise_network_error(http: dict[str, Any], status: int) -> None:
+    """429/5xx -> NetworkError, то есть попадают в ветку ретраев (инвариант AGENTS.md)."""
+    http["result"] = FakeResponse(status, b'{"error": "busy"}')
+    request = make_request()
+
+    with pytest.raises(yandex_music.exceptions.NetworkError):
+        request._request_wrapper("get", "https://api.example.com/x", timeout=1)
+
+
+@pytest.mark.parametrize(
+    "status,expected",
+    [
+        (400, yandex_music.exceptions.BadRequestError),
+        (401, yandex_music.exceptions.UnauthorizedError),
+        (403, yandex_music.exceptions.UnauthorizedError),
+        (404, yandex_music.exceptions.NotFoundError),
+    ],
+)
+def test_permanent_http_statuses_raise_specific_errors(
+    http: dict[str, Any], status: int, expected: type
+) -> None:
+    """400/401/403/404 -> отдельные классы; 401/403/404 не являются NetworkError."""
+    http["result"] = FakeResponse(status, b'{"error": "nope"}')
+    request = make_request()
+
+    with pytest.raises(expected):
+        request._request_wrapper("get", "https://api.example.com/x", timeout=1)
+
+
+def test_connection_error_becomes_network_error_and_is_retried(
+    http: dict[str, Any], _no_sleep: list[float]
+) -> None:
+    """requests.ConnectionError оборачивается в NetworkError -> повтор выполняется."""
+    import requests
+
+    http["raise"] = requests.exceptions.ConnectionError("dns")
+    request = make_request()
+    _install_retry_wrapper(request, tries=2, retry_delay=0)
+
+    with pytest.raises(yandex_music.exceptions.NetworkError):
+        request._request_wrapper("get", "https://api.example.com/x", timeout=1)
+
+    assert len(http["calls"]) == 2
+
+
+def test_timeout_becomes_timed_out_error_and_is_retried(
+    http: dict[str, Any], _no_sleep: list[float]
+) -> None:
+    import requests
+
+    http["raise"] = requests.exceptions.ReadTimeout("slow")
+    request = make_request()
+    _install_retry_wrapper(request, tries=3, retry_delay=0)
+
+    with pytest.raises(yandex_music.exceptions.TimedOutError):
+        request._request_wrapper("get", "https://api.example.com/x", timeout=1)
+
+    assert len(http["calls"]) == 3
+
+
+def test_429_then_success_retries_until_ok(http: dict[str, Any], _no_sleep: list[float]) -> None:
+    http["result"] = [
+        FakeResponse(429, b"{}"),
+        FakeResponse(500, b"{}"),
+        FakeResponse(200, b'{"result": {}}'),
+    ]
+    request = make_request()
+    _install_retry_wrapper(request, tries=5, retry_delay=0)
+
+    assert (
+        request._request_wrapper("get", "https://api.example.com/x", timeout=1) == b'{"result": {}}'
+    )
+    assert len(http["calls"]) == 3
+
+
+def test_insecure_request_passes_verify_false_through_retries(http: dict[str, Any]) -> None:
+    """verify=False от --no-check-certificate доходит до requests даже под обёрткой ретраев."""
+    request = make_request(InsecureRequest)
+    _install_retry_wrapper(request, tries=2, retry_delay=0)
+
+    request._request_wrapper("get", "https://api.example.com/x", timeout=1, verify=True)
+
+    assert http["calls"][0][1]["verify"] is False
+
+
+def test_proxy_and_timeout_reach_requests(http: dict[str, Any]) -> None:
+    request = make_request(timeout=11, proxy_url="socks5://127.0.0.1:1080")
+
+    request.get("https://api.example.com/x")
+
+    kwargs = http["calls"][0][1]
+    assert kwargs["timeout"] == 11
+    assert kwargs["proxies"] == {
+        "http": "socks5://127.0.0.1:1080",
+        "https": "socks5://127.0.0.1:1080",
+    }
+
+
+# --------------------------------------------------------------------------- #
+#  Сохранение токена в ~/.ymd/.env
+# --------------------------------------------------------------------------- #
+
+
+def test_save_token_creates_file_with_0600(fake_home: Path) -> None:
+    _save_token_to_user_env("tok-1")
+
+    env_file = fake_home / ".ymd" / ".env"
+    assert env_file.read_text(encoding="utf-8") == "YANDEX_MUSIC_TOKEN=tok-1\n"
+    if os.name == "posix":
+        assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+
+def test_save_token_replaces_existing_line(fake_home: Path) -> None:
+    env_file = fake_home / ".ymd" / ".env"
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    env_file.write_text("OTHER=1\nYANDEX_MUSIC_TOKEN=old\nLAST=2\n", encoding="utf-8")
+
+    _save_token_to_user_env("new")
+
+    assert env_file.read_text(encoding="utf-8") == "OTHER=1\nYANDEX_MUSIC_TOKEN=new\nLAST=2\n"
+
+
+def test_save_token_reads_file_with_bom(fake_home: Path) -> None:
+    env_file = fake_home / ".ymd" / ".env"
+    env_file.parent.mkdir(parents=True, exist_ok=True)
+    env_file.write_text("\ufeffYANDEX_MUSIC_TOKEN=old\n", encoding="utf-8")
+
+    _save_token_to_user_env("new")
+
+    text = env_file.read_text(encoding="utf-8")
+    assert text == "YANDEX_MUSIC_TOKEN=new\n"
+    assert "\ufeff" not in text
+
+
+def test_save_token_written_without_bom(fake_home: Path) -> None:
+    _save_token_to_user_env("tok")
+
+    raw = (fake_home / ".ymd" / ".env").read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf")
+
+
+# --------------------------------------------------------------------------- #
+#  Device Flow
+# --------------------------------------------------------------------------- #
+
+
+class FakeDeviceToken:
+    access_token = "device-token-1234567890"
+    expires_in = 31536000
+
+
+class FakeDeviceClient:
+    """Замена yandex_music.Client внутри get_token_via_device_flow."""
+
+    instances: list["FakeDeviceClient"] = []
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self.args = args
+        self.kwargs = kwargs
+        FakeDeviceClient.instances.append(self)
+
+    def device_auth(self, on_code: Any = None, **kwargs: Any) -> FakeDeviceToken:
+        on_code(FakeCode())
+        return FakeDeviceToken()
+
+
+class FakeCode:
+    verification_url = "https://oauth.yandex.ru/device"
+    user_code = "ABCD-1234"
+
+
+@pytest.fixture
+def device_client(monkeypatch: pytest.MonkeyPatch) -> type[FakeDeviceClient]:
+    import yandex_music
+
+    FakeDeviceClient.instances = []
+    monkeypatch.setattr(yandex_music, "Client", FakeDeviceClient)
+    monkeypatch.setattr("webbrowser.open", lambda url: True)
+    return FakeDeviceClient
+
+
+def test_device_flow_returns_token_and_saves_it(
+    device_client: type[FakeDeviceClient], fake_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    token = get_token_via_device_flow()
+
+    assert token == "device-token-1234567890"
+    assert (
+        (fake_home / ".ymd" / ".env").read_text(encoding="utf-8").startswith("YANDEX_MUSIC_TOKEN=")
+    )
+    out = capsys.readouterr().out
+    assert "ABCD-1234" in out
+    # полный токен в stdout не печатается, только префикс
+    assert "device-token-1234567890" not in out
+
+
+def test_device_flow_ignores_proxy_and_timeout(
+    device_client: type[FakeDeviceClient], fake_home: Path
+) -> None:
+    """
+    ФАКТЧЕСКОЕ поведение (баг A1 в REVIEW.md): Device Flow создаёт Client() без
+    аргументов, поэтому --proxy / --timeout / --no-check-certificate на него не влияют.
+    """
+    get_token_via_device_flow()
+
+    created = device_client.instances[0]
+    assert "request" not in created.kwargs
+    assert created.args == ()
+
+
+def test_device_flow_failure_becomes_authentication_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    import yandex_music
+
+    class Broken:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def device_auth(self, *args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("expired_code")
+
+    monkeypatch.setattr(yandex_music, "Client", Broken)
+    monkeypatch.setattr("webbrowser.open", lambda url: True)
+
+    with pytest.raises(AuthenticationError) as exc:
+        get_token_via_device_flow()
+
+    assert "expired_code" in str(exc.value)
+
+
+def test_init_client_without_token_falls_back_to_device_flow(
+    spy_client: type[SpyClient], monkeypatch: pytest.MonkeyPatch, fake_home: Path
+) -> None:
+    monkeypatch.setattr(api_client, "get_token_via_device_flow", lambda: "flow-token")
+
+    client = init_client(token=None)
+
+    assert client.token == "flow-token"
+
+
+def test_fake_request_records_calls() -> None:
+    """Самопроверка тестовой заглушки Request (используется в тестах metadata)."""
+    request = FakeRequest(b"bytes")
+    request.retrieve("cover")
+    assert request.urls == ["cover"]
