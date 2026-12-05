@@ -646,3 +646,89 @@ def test_artist_podcasts_pagination_without_pager(
     source = resolver.resolve_source("https://music.yandex.ru/artist/42/podcasts").source
 
     assert len(source) == 101
+
+
+# --------------------------------------------------------------------------- #
+#  Несуществующие числовые ID: читаемая ошибка вместо ответа API
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        yandex_music.exceptions.NotFoundError("not found"),
+        yandex_music.exceptions.BadRequestError("validate"),
+    ],
+)
+def test_resolve_track_id_api_error_is_readable(
+    resolver: LinkResolver, fake_client: FakeClient, exc: BaseException
+) -> None:
+    """404/400 от API превращаются в «Трек не найден: <id>», а не в сырой ответ."""
+    fake_client.responses["tracks"] = exc
+
+    with pytest.raises(ResolveError) as got:
+        resolver.resolve_track_id(81924969)
+
+    assert str(got.value) == "Трек не найден: 81924969"
+    assert got.value.__cause__ is exc
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        yandex_music.exceptions.NotFoundError("not found"),
+        yandex_music.exceptions.BadRequestError("validate"),
+    ],
+)
+def test_resolve_album_id_api_error_is_readable(
+    resolver: LinkResolver, fake_client: FakeClient, exc: BaseException
+) -> None:
+    fake_client.responses["albums"] = exc
+
+    with pytest.raises(ResolveError) as got:
+        resolver.resolve_album_id(999999999999)
+
+    assert str(got.value) == "Альбом не найден: 999999999999"
+    assert "validate" not in str(got.value)
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        yandex_music.exceptions.NotFoundError("not found"),
+        yandex_music.exceptions.BadRequestError("validate"),
+    ],
+)
+def test_resolve_artist_id_api_error_is_readable(
+    resolver: LinkResolver, fake_client: FakeClient, exc: BaseException
+) -> None:
+    fake_client.responses["artists"] = exc
+
+    with pytest.raises(ResolveError) as got:
+        resolver.resolve_artist_id(999999999999)
+
+    assert str(got.value) == "Исполнитель не найден: 999999999999"
+
+
+def test_resolve_album_url_of_missing_album_is_readable(
+    resolver: LinkResolver, fake_client: FakeClient
+) -> None:
+    """Через ссылку поведение то же: код 1, текст «Альбом не найден: <id>»."""
+    fake_client.responses["albums"] = yandex_music.exceptions.BadRequestError(
+        "{'name': 'validate', 'message': 'Parameters requirements are not met'}"
+    )
+
+    with pytest.raises(ResolveError) as got:
+        resolver.resolve_source("https://music.yandex.ru/album/999999999999")
+
+    assert str(got.value) == "Альбом не найден: 999999999999"
+
+
+def test_resolve_album_network_error_is_not_masked_as_not_found(
+    resolver: LinkResolver, fake_client: FakeClient
+) -> None:
+    """Сетевой сбой остаётся сетевой ошибкой — его повторяют ретраи, а не «не найдено»."""
+    fake_client.responses["albums"] = yandex_music.exceptions.TimedOutError()
+
+    with pytest.raises(yandex_music.exceptions.TimedOutError):
+        resolver.resolve_album_id(1)

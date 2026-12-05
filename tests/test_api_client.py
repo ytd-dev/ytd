@@ -7,6 +7,7 @@
 
 import os
 import stat
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from yandex_music.utils.request import Request
 import ymd.api.client as api_client
 from ymd.api.client import (
     ConfiguredRequest,
+    _format_expires_in,
     _save_token_to_user_env,
     get_token_via_device_flow,
     init_client,
@@ -688,3 +690,73 @@ def test_fake_request_records_calls() -> None:
     request = FakeRequest(b"bytes")
     request.retrieve("cover")
     assert request.urls == ["cover"]
+
+
+# --------------------------------------------------------------------------- #
+#  Человекочитаемый срок действия токена
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [
+        (365 * 86400, "365 дней"),
+        (86400, "1 день"),
+        (2 * 86400, "2 дня"),
+        (5 * 86400, "5 дней"),
+        (21 * 86400, "21 день"),
+        (30 * 86400, "30 дней"),
+        (11 * 86400, "11 дней"),
+        (111 * 86400, "111 дней"),
+        (3 * 3600, "3 ч."),
+        (23 * 3600 + 59 * 60 + 59, "23 ч."),
+        (30 * 60, "30 мин."),
+        (60, "1 мин."),
+        (59, "59 сек."),
+    ],
+)
+def test_format_expires_in_words(seconds: int, expected: str) -> None:
+    assert _format_expires_in(seconds).startswith(expected)
+
+
+def test_format_expires_in_days_shows_expiry_date() -> None:
+    """Год жизни токена — «365 дней (до <дата>)», а не «31536000 секунд»."""
+    assert _format_expires_in(365 * 86400) == (
+        f"365 дней (до {(date.today() + timedelta(days=365)).isoformat()})"
+    )
+
+
+def test_format_expires_in_short_terms_have_no_date() -> None:
+    assert "(до" not in _format_expires_in(6 * 3600)
+    assert "(до" not in _format_expires_in(45 * 60)
+
+
+@pytest.mark.parametrize("seconds", [None, 0, -1])
+def test_format_expires_in_empty_for_unknown(seconds: int | None) -> None:
+    assert _format_expires_in(seconds) == ""
+
+
+def test_device_flow_prints_readable_expiry(
+    device_client: type[FakeDeviceClient], fake_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """expires_in=31536000 → «Истекает через: 365 дней (до …)», сырых секунд нет."""
+    get_token_via_device_flow()
+
+    out = capsys.readouterr().out
+    assert "Истекает через: 365 дней (до " in out
+    assert "31536000" not in out
+
+
+def test_device_flow_skips_expiry_line_when_unknown(
+    device_client: type[FakeDeviceClient],
+    fake_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(FakeDeviceToken, "expires_in", None)
+
+    assert get_token_via_device_flow() == "device-token-1234567890"
+
+    out = capsys.readouterr().out
+    assert "Истекает через" not in out
+    assert "Токен получен" in out

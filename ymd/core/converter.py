@@ -38,6 +38,30 @@ FFMPEG_MUXERS = {
     ".aac": "adts",
 }
 
+# Команды установки для подсказки пользователю: без ffmpeg программа остаётся
+# работоспособной, но без конвертации в MP3 и ремукса FLAC (контракт README §2.1).
+FFMPEG_INSTALL_HINTS: tuple[tuple[str, str], ...] = (
+    ("Windows", "winget install Gyan.FFmpeg  (или: scoop install ffmpeg)"),
+    ("Linux (Debian/Ubuntu)", "sudo apt update && sudo apt install -y ffmpeg"),
+    ("macOS", "brew install ffmpeg"),
+)
+
+
+def ffmpeg_missing_message(reason: str | None = None) -> str:
+    """Текст предупреждения об отсутствии ffmpeg: последствия и команды установки."""
+    width = max(len(label) for label, _ in FFMPEG_INSTALL_HINTS)
+    lines = [
+        "⚠️  ffmpeg не найден — программа работает неполно:",
+        "    конвертация в MP3 и ремукс FLAC недоступны; треки будут сохранены",
+        "    в нативном формате API (.m4a/.mp4), без гарантированного .mp3/.flac.",
+        "    Скачивание продолжается, прерывать прогон не нужно.",
+    ]
+    if reason:
+        lines.append(f"    Он нужен для: {reason}.")
+    lines.append("    Установка:")
+    lines.extend(f"      {label:<{width}}  {command}" for label, command in FFMPEG_INSTALL_HINTS)
+    return "\n".join(lines)
+
 
 def _resolve_binary(path: str) -> str | None:
     """
@@ -92,6 +116,18 @@ class AudioConverter:
         """True, если ffmpeg доступен."""
         return self.ffmpeg_path is not None
 
+    def warn_ffmpeg_missing(self) -> bool:
+        """Печатает предупреждение с командами установки.
+
+        Возвращает True, если ffmpeg не найден (т.е. предупреждение показано).
+        Дальнейшие convert() повторяют его только в логе: текст на прогон один.
+        """
+        if self.ffmpeg_available():
+            return False
+        print(ffmpeg_missing_message())
+        self._warned_missing = True
+        return True
+
     def convert(self, input_path: Path, plan: ConversionPlan, overwrite: bool = False) -> Path:
         """
         Приводит файл к плану и возвращает итоговый путь.
@@ -130,14 +166,11 @@ class AudioConverter:
 
         ffmpeg = self.ffmpeg_path
         if not ffmpeg:
-            msg = (
-                "⚠️  ffmpeg не найден! Требуется для: "
-                f"{plan.reason or 'конвертации'}. "
-                "Установите ffmpeg (https://ffmpeg.org) и повторите."
-                " Сохраняем в исходном формате."
-            )
+            # предупреждение — одно на прогон: его печатает ещё main() до начала
+            # закачки (warn_ffmpeg_missing), иначе пользователь узнавал бы об
+            # отсутствии ffmpeg только на первом же треке
             if not self._warned_missing:
-                print(msg)
+                print(ffmpeg_missing_message(plan.reason))
                 self._warned_missing = True
             logger.warning("ffmpeg не найден — файл остаётся в исходном формате")
             return input_path

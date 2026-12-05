@@ -226,22 +226,45 @@ class LinkResolver:
 
         Client.tracks() уже возвращает полные Track (у Track нет fetch_track,
         он есть только у TrackShort).
+
+        Raises:
+            ResolveError: если трека с таким ID нет (в том числе когда API
+                отвечает 400/404 — иначе в консоли печатается сырой словарь
+                вида {'name': 'validate', 'message': '...'}).
         """
-        tracks = self.client.tracks([int(track_id)])
+        try:
+            tracks = self.client.tracks([int(track_id)])
+        except (
+            yandex_music.exceptions.NotFoundError,
+            yandex_music.exceptions.BadRequestError,
+        ) as e:
+            raise ResolveError(f"Трек не найден: {track_id}") from e
         if not tracks or tracks[0] is None:
             raise ResolveError(f"Трек не найден: {track_id}")
         return tracks[0]
 
     def resolve_album_id(self, album_id: int) -> Album:
-        """Разрешает числовой ID альбома."""
-        albums = self.client.albums([int(album_id)])
+        """Разрешает числовой ID альбома (несуществующий — ResolveError, а не ответ API)."""
+        try:
+            albums = self.client.albums([int(album_id)])
+        except (
+            yandex_music.exceptions.NotFoundError,
+            yandex_music.exceptions.BadRequestError,
+        ) as e:
+            raise ResolveError(f"Альбом не найден: {album_id}") from e
         if not albums or albums[0] is None:
             raise ResolveError(f"Альбом не найден: {album_id}")
         return albums[0]
 
     def resolve_artist_id(self, artist_id: int) -> Artist:
-        """Разрешает числовой ID исполнителя."""
-        artists = self.client.artists([int(artist_id)])
+        """Разрешает числовой ID исполнителя (несуществующий — ResolveError)."""
+        try:
+            artists = self.client.artists([int(artist_id)])
+        except (
+            yandex_music.exceptions.NotFoundError,
+            yandex_music.exceptions.BadRequestError,
+        ) as e:
+            raise ResolveError(f"Исполнитель не найден: {artist_id}") from e
         if not artists or artists[0] is None:
             raise ResolveError(f"Исполнитель не найден: {artist_id}")
         return artists[0]

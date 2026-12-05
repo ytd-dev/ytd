@@ -520,13 +520,17 @@ class TrackDownloader:
         # имени, чтобы нумерация « (1)» была общей для входного и итогового файла.
         renumbered = False
         if not self.config.overwrite:
-            collision = full_path if full_path.exists() else (tmp_path if tmp_path.exists() else None)
+            collision = (
+                full_path if full_path.exists() else (tmp_path if tmp_path.exists() else None)
+            )
             if collision is not None:
                 unique = get_unique_filename(collision)
                 tmp_path = tmp_path.with_name(unique.stem + native_ext)
                 renumbered = True
-                print(f"  ⚠️ Совпадение имён: {collision.name} уже существует — сохраняем как "
-                      f"{unique.stem}{full_path.suffix}")
+                print(
+                    f"  ⚠️ Совпадение имён: {collision.name} уже существует — сохраняем как "
+                    f"{unique.stem}{full_path.suffix}"
+                )
 
         # Скачивание в файл-заметку '.part': недокачанный файл не выглядит
         # как аудио (его не видят --skip-existing, --recheck и плееры), а после

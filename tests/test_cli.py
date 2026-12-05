@@ -5,6 +5,7 @@
 подменяются заглушками в ymd.cli.main.
 """
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ from factories import (
     write_bytes,
 )
 
+from ymd import __version__
 from ymd.cli.main import (
     EXIT_ERROR,
     EXIT_INTERRUPTED,
@@ -31,8 +33,9 @@ from ymd.cli.main import (
     collect_tracks,
     main,
 )
-from ymd.cli.parser import parse_args
+from ymd.cli.parser import create_parser, parse_args
 from ymd.config import AppConfig
+from ymd.core.converter import AudioConverter
 from ymd.core.downloader import recheck_bitrates, save_tracks_list
 from ymd.exceptions import AuthenticationError, ResolveError
 from ymd.filesystem.paths import DEFAULT_PATTERNS, SourceType
@@ -371,6 +374,9 @@ class FakeDownloader:
         self.errors = errors
         self.download_calls: list[list[Any]] = []
         self.playlist_title = ""
+        # заведомо не существующий ffmpeg: main() проверяет его наличие в шапке,
+        # и тесты могут считать, сколько раз прозвучало предупреждение
+        self.converter = AudioConverter(ffmpeg_path=":this-path-is-not-ffmpeg:")
 
     def album_tracks(
         self, album: Any, apply_filters: bool = False, artist_id: Any = None
@@ -756,3 +762,155 @@ def test_main_recheck_after_download(
     )
 
     assert main(["--track-id", "1", "--dir", str(tmp_path), "--recheck"]) == EXIT_SUCCESS
+
+
+# --------------------------------------------------------------------------- #
+#  Справка: баннер, выравнивание колонок, примеры
+# --------------------------------------------------------------------------- #
+
+
+def test_version_constant_matches_pyproject() -> None:
+    """Версия в пакете и в pyproject.toml обязана совпадать (релиз 0.0.3)."""
+    root = Path(__file__).resolve().parent.parent
+    match = re.search(r'^version = "([^"]+)"', (root / "pyproject.toml").read_text("utf-8"), re.M)
+
+    assert match is not None
+    assert match.group(1) == __version__ == "0.0.3"
+
+
+def test_help_starts_with_version_banner() -> None:
+    lines = create_parser().format_help().splitlines()
+
+    assert (
+        lines[0]
+        == f"YMD (v{__version__}) — Download tracks, albums, artists and playlists from Yandex Music."
+    )
+    assert set(lines[1]) == {"="}
+    assert lines[2] == ""
+    assert lines[3].startswith("usage:")
+
+
+def test_help_banner_mentions_version_number() -> None:
+    assert f"YMD (v{__version__})" in create_parser().format_help()
+
+
+def test_missing_source_output_starts_with_banner(capsys: pytest.CaptureFixture[str]) -> None:
+    """И при запуске без источника первой строкой идёт баннер, потом usage/ошибка."""
+    with pytest.raises(SystemExit):
+        main(["--dir", "."])
+
+    lines = capsys.readouterr().err.splitlines()
+    assert lines[0].startswith(f"YMD (v{__version__})")
+    assert set(lines[1]) == {"="}
+    usage_line = next(i for i, line in enumerate(lines) if line.startswith("usage:"))
+    assert usage_line > 1
+    assert any(line.startswith("ymd: error:") for line in lines)
+
+
+def test_help_option_column_is_single(capsys: pytest.CaptureFixture[str]) -> None:
+    """Описания всех ключей начинаются с одного столбца — правая колонка ровная."""
+    positions: set[int] = set()
+    for line in create_parser().format_help().splitlines():
+        if not line.startswith("  -"):
+            continue
+        gap = re.search(r"\s\s\S", line)
+        assert gap is not None, f"описание уехало на новую строку: {line!r}"
+        positions.add(gap.start() + 2)
+
+    assert len(positions) == 1
+    assert next(iter(positions)) <= 42
+
+
+@pytest.mark.parametrize(
+    "flag",
+    ["-q, --quality {", "--cover-resolution original|N", "--lyrics-format {NONE"],
+)
+def test_long_options_keep_help_on_the_same_line(flag: str) -> None:
+    """Длинные ключи не вытесняют описание на следующую строку."""
+    line = next(
+        raw for raw in create_parser().format_help().splitlines() if raw.strip().startswith(flag)
+    )
+
+    assert len(line.split()) > len(flag.split())
+
+
+def test_help_ends_with_examples() -> None:
+    epilog = create_parser().format_help().split("examples:")[-1]
+    commands = [raw.strip() for raw in epilog.splitlines() if raw.strip().startswith("ymd ")]
+
+    assert len(commands) >= 3
+    assert any("--list-only" in c for c in commands)
+    assert any("-q 320 --skip-existing" in c for c in commands)
+
+
+def test_version_flag_prints_release(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        main(["--version"])
+
+    assert f"ymd {__version__}" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- #
+#  Предупреждение об отсутствии FFmpeg в шапке запуска
+# --------------------------------------------------------------------------- #
+
+
+def _stub_track_run(monkeypatch: pytest.MonkeyPatch) -> FakeDownloader:
+    from ymd.api.resolver import ResolvedSource
+
+    downloader = FakeDownloader(tracks=[make_track()])
+    monkeypatch.setattr("ymd.cli.main.TrackDownloader", lambda *_a: downloader)
+    monkeypatch.setattr(
+        "ymd.cli.main._resolve_source",
+        lambda _c, _cl: ResolvedSource(make_track(), SourceType.TRACK),
+    )
+    return downloader
+
+
+@pytest.mark.parametrize("flags", [["-q", "2"], ["-q", "192"], ["-q", "320"], ["--force-mp3"]])
+def test_main_warns_about_missing_ffmpeg(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stub_client: FakeClient,
+    capsys: pytest.CaptureFixture[str],
+    flags: list[str],
+) -> None:
+    """Без ffmpeg там, где нужна конвертация, — предупреждение с командами установки."""
+    _stub_track_run(monkeypatch)
+
+    assert main(["--track-id", "1", "--dir", str(tmp_path), *flags]) == EXIT_SUCCESS
+
+    out = capsys.readouterr().out
+    assert "ffmpeg не найден" in out
+    assert "winget install Gyan.FFmpeg" in out
+    assert "sudo apt update && sudo apt install -y ffmpeg" in out
+    assert "brew install ffmpeg" in out
+    assert out.count("ffmpeg не найден") == 1, "предупреждение не должно повторяться на треках"
+
+
+@pytest.mark.parametrize("flags", [[], ["-q", "1"], ["--list-only", "-q", "320"]])
+def test_main_silent_about_ffmpeg_when_not_needed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stub_client: FakeClient,
+    capsys: pytest.CaptureFixture[str],
+    flags: list[str],
+) -> None:
+    """-q 0/1 без --force-mp3 и --list-only ffmpeg не требуют — молчим."""
+    _stub_track_run(monkeypatch)
+
+    main(["--track-id", "1", "--dir", str(tmp_path), *flags])
+
+    assert "ffmpeg не найден" not in capsys.readouterr().out
+
+
+def test_main_recheck_without_source_needs_no_ffmpeg(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_bytes(tmp_path / "a.mp3", mp3_bytes())
+
+    assert main(["--recheck", "--dir", str(tmp_path), "-q", "320"]) == EXIT_SUCCESS
+
+    out = capsys.readouterr().out
+    assert "ffmpeg не найден" not in out
+    assert "128 kbps" in out

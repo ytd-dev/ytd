@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from ymd.core.converter import AudioConverter
+from ymd.core.converter import AudioConverter, ffmpeg_missing_message
 from ymd.core.quality import ConversionPlan
 from ymd.exceptions import ConversionError
 
@@ -694,3 +694,56 @@ def test_foreign_target_is_still_protected(
     assert converter.convert(src, plan_in_place()) == src
     assert target.read_bytes() == b"foreign"
     assert src.exists()
+
+
+# --------------------------------------------------------------------------- #
+#  Текст предупреждения об отсутствии ffmpeg
+# --------------------------------------------------------------------------- #
+
+
+def test_missing_message_lists_install_commands_for_all_os() -> None:
+    """Подсказка должна подходить и Windows, и Linux, и macOS."""
+    text = ffmpeg_missing_message()
+
+    assert "ffmpeg не найден" in text
+    assert "winget install Gyan.FFmpeg" in text
+    assert "scoop install ffmpeg" in text
+    assert "sudo apt update && sudo apt install -y ffmpeg" in text
+    assert "brew install ffmpeg" in text
+
+
+def test_missing_message_names_the_reason() -> None:
+    assert "транскод в MP3" in ffmpeg_missing_message("транскод в MP3")
+
+
+def test_warn_ffmpeg_missing_reports_and_prints(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    conv = AudioConverter()
+
+    assert conv.warn_ffmpeg_missing() is True
+    assert "ffmpeg не найден" in capsys.readouterr().out
+
+
+def test_warn_ffmpeg_missing_silent_when_available(capsys: pytest.CaptureFixture[str]) -> None:
+    conv = AudioConverter(ffmpeg_path="ffmpeg")
+
+    assert conv.warn_ffmpeg_missing() is False
+    assert capsys.readouterr().out == ""
+
+
+def test_convert_reuses_the_single_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """main() предупредил в шапке — convert() молчит, дублей в консоли нет."""
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    conv = AudioConverter()
+    conv.warn_ffmpeg_missing()
+    capsys.readouterr()
+
+    src = tmp_path / "a.m4a"
+    src.write_bytes(b"x")
+    conv.convert(src, plan_transcode())
+
+    assert "ffmpeg не найден" not in capsys.readouterr().out

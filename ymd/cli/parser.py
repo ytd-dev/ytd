@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ymd import __version__
 from ymd.config import (
@@ -21,8 +23,71 @@ from ymd.config import (
 )
 from ymd.filesystem.paths import DEFAULT_PATTERNS, SourceType
 
-# Values accepted by --compatibility-level (1 disables FLAC requests).
+# Значения accepted by --compatibility-level (1 disables FLAC requests).
 COMPATIBILITY_LEVELS = (0, 1)
+
+if TYPE_CHECKING:  # только для аннотаций: рантайм-зависимостей не добавляем
+    from _typeshed import SupportsWrite
+
+
+def banner() -> str:
+    """Первая строка справки: название, версия и разделитель.
+
+    Печатается и для ``ymd -h``, и для ``ymd`` без аргументов (argparse пишет
+    usage+ошибку в stderr), поэтому баннер не берётся из ``description`` —
+    иначе он дублировался бы под строкой ``usage:``.
+    """
+    title = (
+        f"YMD (v{__version__}) — Download tracks, albums, artists and playlists from Yandex Music."
+    )
+    # разделитель не шире терминала: на узкой консоли линия не переносится
+    width = max(40, min(shutil.get_terminal_size().columns, len(title)))
+    return f"{title}\n{'=' * width}\n\n"
+
+
+class BannerArgumentParser(argparse.ArgumentParser):
+    """``argparse.ArgumentParser``, у которого баннер — самая первая строка вывода.
+
+    ``format_help`` отвечает за ``-h``/``--help``, ``print_usage`` — за случай
+    ошибки разбора (``parser.error`` печатает usage в stderr перед текстом
+    ошибки), поэтому переопределены оба.
+    """
+
+    def format_help(self) -> str:
+        return banner() + super().format_help()
+
+    def print_usage(self, file: SupportsWrite[str] | None = None) -> None:
+        target: SupportsWrite[str] = sys.stdout if file is None else file
+        target.write(banner())
+        super().print_usage(target)
+
+
+class YmdHelpFormatter(argparse.RawDescriptionHelpFormatter):
+    """Справка с ровной правой колонкой описаний.
+
+    ``RawDescriptionHelpFormatter`` сохраняет как есть ``description``/``epilog``
+    (наши многострочные блоки с примерами), а ``max_help_position=42`` держит
+    описания в одной строке с длинными ключами вида
+    ``-q, --quality {0,1,2,192,256,320}`` и ``--cover-resolution original|N``.
+    Ширина берётся из терминала (не уже 76 и не шире 100 символов), чтобы
+    длинные help-тексты не превращались в одну простыню на широком терминале.
+    """
+
+    def __init__(
+        self,
+        prog: str,
+        indent_increment: int = 2,
+        max_help_position: int = 42,
+        width: int | None = None,
+    ) -> None:
+        if width is None:
+            width = max(76, min(shutil.get_terminal_size().columns - 2, 100))
+        super().__init__(
+            prog,
+            indent_increment=indent_increment,
+            max_help_position=max_help_position,
+            width=width,
+        )
 
 
 def _positive_int(value: str) -> int:
@@ -114,24 +179,40 @@ def _compatibility_level_arg(value: str) -> int:
 
 def create_parser() -> argparse.ArgumentParser:
     """Create the one and only argument parser of the CLI."""
-    parser = argparse.ArgumentParser(
+    parser = BannerArgumentParser(
         prog="ymd",
-        description=f"YMD (v{__version__}) — Download tracks, albums, artists and playlists from Yandex Music.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=(
+        formatter_class=YmdHelpFormatter,
+        description=(
             "qualities: 0 = AAC 64kbps (.m4a), 1 = AAC 192kbps (.m4a),\n"
             "2 = maximum available (FLAC remuxed to .flac when possible, MP3 otherwise),\n"
             "192/256/320 = strict MP3 at that bitrate: if the track has FLAC, the\n"
             "lossless stream is downloaded and transcoded to MP3 (CBR); a lossy\n"
-            "source is never upscaled above the bitrate the API reports.\n"
-            "\n"
+            "source is never upscaled above the bitrate the API reports."
+        ),
+        epilog=(
             "if --token is absent the YANDEX_MUSIC_TOKEN environment variable\n"
             "is used, then YANDEX_MUSIC_TOKEN from a local .env file or from\n"
             "~/.ymd/.env; when all of that is absent too the interactive Yandex\n"
             "device flow (OAuth) is started (the received token is then stored\n"
             "in ~/.ymd/.env automatically).\n"
             "\n"
-            "MP3 conversion requires FFmpeg; --recheck reads bitrates with mutagen."
+            "MP3 conversion requires FFmpeg; --recheck reads bitrates with mutagen.\n"
+            "\n"
+            "examples:\n"
+            "  one track in the best available quality: .flac when the track has a\n"
+            "  lossless stream (otherwise .mp3), with tags and an embedded cover\n"
+            "    ymd --url https://music.yandex.ru/album/16554671/track/81924969 -q 2\n"
+            "\n"
+            "  whole album as MP3 320, files already on disk are skipped, so a\n"
+            "  repeated run costs no traffic and no API calls\n"
+            "    ymd --url https://music.yandex.ru/album/24070292 -q 320 --skip-existing\n"
+            "\n"
+            "  playlist without downloading anything: only a text list of its\n"
+            "  tracks, no traffic and no tags touched\n"
+            "    ymd --playlist-id likes --list-only\n"
+            "\n"
+            "  audit the real bitrates of files already downloaded, offline\n"
+            "    ymd --recheck --dir ~/Music"
         ),
     )
 

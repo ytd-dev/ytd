@@ -239,6 +239,24 @@ def _run_recheck(config: AppConfig) -> int:
 # ------------------------------------------------------------------- main
 
 
+def _warn_if_ffmpeg_needed(config: AppConfig, downloader, has_source: bool) -> None:
+    """Одно предупреждение об отсутствии ffmpeg — ещё до первой закачки.
+
+    Показываем его в шапке, а не на первом треке с конвертацией: пользователь
+    должен видеть, что .mp3/.flac в этом прогоне не получится, до того как
+    потрачен трафик. Прогон при этом НЕ прерывается (контракт AGENTS.md и
+    README §2.1): файлы останутся в нативном контейнере API.
+    """
+    if config.list_only or (config.recheck and not has_source):
+        # --list-only ничего не пишет в аудио, самостоятельный --recheck
+        # работает через mutagen и ffmpeg не трогает
+        return
+    if config.quality not in (2, 192, 256, 320) and not config.force_mp3:
+        # -q 0/1 без --force-mp3 сохраняют AAC как есть — конвертация не нужна
+        return
+    downloader.converter.warn_ffmpeg_missing()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the downloader application. Returns the process exit code."""
     _configure_stdio()
@@ -281,6 +299,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         client = create_client_from_config(config)
         downloader = TrackDownloader(client, config)
+        _warn_if_ffmpeg_needed(config, downloader, has_source)
 
         resolved = _resolve_source(config, client)
         _apply_path_pattern(config, resolved)

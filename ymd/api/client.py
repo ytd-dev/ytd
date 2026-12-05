@@ -8,6 +8,7 @@ import logging
 import os
 import time
 import warnings
+from datetime import date, timedelta
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -336,6 +337,39 @@ def _save_token_to_user_env(token_str: str) -> None:
         logger.warning(f"Не удалось сохранить токен в ~/.ymd/.env: {e}")
 
 
+def _plural_ru(value: int, one: str, few: str, many: str) -> str:
+    """Русское склонение существительного с числом: 1 день, 2 дня, 5 дней, 21 день."""
+    last_two = abs(value) % 100
+    if 11 <= last_two <= 14:
+        form = many
+    else:
+        last = last_two % 10
+        form = one if last == 1 else few if 2 <= last <= 4 else many
+    return f"{value} {form}"
+
+
+def _format_expires_in(seconds: int | None) -> str:
+    """
+    Человекочитаемый срок действия токена вместо «31536000 секунд».
+
+    Дни (с датой истечения) показываются от суток и больше — OAuth-токены Яндекса
+    живут год, и «31536000 секунд» читается хуже, чем «365 дней (до 2027-12-05)».
+    Пустая строка, если срок неизвестен (None) или нулевой/отрицательный: такую
+    строку печатать не нужно.
+    """
+    if seconds is None or seconds <= 0:
+        return ""
+    if seconds >= 86400:
+        days = seconds // 86400
+        until = date.today() + timedelta(days=days)
+        return f"{_plural_ru(days, 'день', 'дня', 'дней')} (до {until.isoformat()})"
+    if seconds >= 3600:
+        return f"{seconds // 3600} ч."
+    if seconds >= 60:
+        return f"{seconds // 60} мин."
+    return f"{seconds} сек."
+
+
 def get_token_via_device_flow(request: Request | None = None) -> str:
     """
     Получает OAuth токен через Device Flow (Яндекс просит подтвердить вход
@@ -376,7 +410,9 @@ def get_token_via_device_flow(request: Request | None = None) -> str:
         # Сам токен (даже префикс) в stdout не печатается: лог терминала и
         # артефакты CI не должны содержать материал для компрометации.
         print("\n✅ Токен получен")
-        print(f"   Истекает через: {token.expires_in} секунд")
+        expires_in = _format_expires_in(token.expires_in)
+        if expires_in:
+            print(f"   Истекает через: {expires_in}")
 
         _save_token_to_user_env(token.access_token)
         return token.access_token
