@@ -179,8 +179,9 @@ def create_parser() -> argparse.ArgumentParser:
         "--recheck",
         action="store_true",
         help=(
-            "scan --dir for MP3 files and write a report of their real bitrates "
-            "(read with mutagen); can be used on its own, without a source"
+            "scan --dir for audio files (.mp3, .m4a, .mp4, .flac) and write a report "
+            "of their real bitrates (read with mutagen); can be used on its own, "
+            "without a source"
         ),
     )
 

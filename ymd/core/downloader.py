@@ -43,6 +43,11 @@ ALBUMS_PAGE_SIZE = 100
 # Расширения, которые считаются «уже скачанным треком» для --skip-existing.
 AUDIO_SUFFIXES = (".mp3", ".m4a", ".flac", ".mp4")
 
+# Плейсхолдеры, значение которых зависит от ответа API (выбранного потока).
+# Пока шаблона пути их не содержит, целевое имя файла известно до запроса
+# tracks_file_info — и --skip-existing работает без сети.
+SELECTION_PLACEHOLDERS = ("{bitrate}", "{extension}", "{extension_no_dot}")
+
 STATUS_DOWNLOADED = "downloaded"
 STATUS_SKIPPED = "skipped"
 STATUS_UNAVAILABLE = "unavailable"
@@ -140,6 +145,8 @@ class TrackDownloader:
         # Содержимое посещённых каталогов: {путь: {имена без расширения}}.
         # --skip-existing без этого обходит папку на каждый трек (O(N²) на альбом).
         self._listing_cache: dict[Path, set[str]] = {}
+        # Кэш ответа «нужен ли ответ API для формирования имени файла».
+        self._pattern_needs_selection: bool | None = None
         # Название плейлиста-источника для плейсхолдера {playlist}: задаёт
         # cli/main.py из ResolvedSource.playlist_title (см. api/resolver.py).
         # Вне плейлистов пусто — {playlist} раскрывается в пустую строку.
@@ -339,6 +346,50 @@ class TrackDownloader:
             except OSError as e:
                 logger.warning(f"Не удалось удалить {path}: {e}")
 
+    def _pattern_needs_api(self) -> bool:
+        """Зависит ли путь от выбранного потока (есть ли в шаблоне битрейт/расширение)."""
+        if self._pattern_needs_selection is None:
+            self._pattern_needs_selection = any(
+                ph in self.path_pattern for ph in SELECTION_PLACEHOLDERS
+            )
+        return self._pattern_needs_selection
+
+    def _early_skip_check(
+        self,
+        full: Track,
+        index: int,
+        total: int,
+        track_number: int | None,
+    ) -> DownloadResult | None:
+        """
+        --skip-existing до обращения к API (§3.7).
+
+        Если шаблон пути не содержит {bitrate}/{extension}/{extension_no_dot},
+        имя файла не зависит от выбранного потока: проверяем каталог заранее и
+        не дёргаем tracks_file_info на каждый уже скачанный трек.
+
+        Returns:
+            DownloadResult(STATUS_SKIPPED) либо None — когда проверку провести
+            нельзя (шаблон зависит от API) и нужен обычный путь.
+        """
+        if not self.config.skip_existing or self._pattern_needs_api():
+            return None
+
+        number = track_number
+        if number is None:
+            number = self._global_numbers.get(str(full.id))
+        track_info = self._build_track_info(full, None, track_number=number)
+        rel_path = self.namer.format_filename(track_info, self.path_pattern, extension=".mp3")
+        rel_path = self._reserve_path(rel_path, str(full.id))
+        full_path = Path(self.config.output_dir) / rel_path
+        if not self._is_already_downloaded(full_path):
+            return None
+
+        print(f"[{index}/{total}] ⏭️ Уже существует: {rel_path}")
+        return DownloadResult(
+            STATUS_SKIPPED, track=full, path=full_path, message="Файл уже существует"
+        )
+
     def download_track(
         self, track: Track | None, index: int = 0, total: int = 0, track_number: int | None = None
     ) -> DownloadResult:
@@ -386,6 +437,12 @@ class TrackDownloader:
             self.unavailable_tracks.append(full)
             print(f"[{index}/{total}] 🚫 Недоступен: {title_line}")
             return DownloadResult(STATUS_UNAVAILABLE, track=full, message="Трек недоступен")
+
+        # 1b. --skip-existing без обращения к API: имя файла известно заранее,
+        # если шаблон пути не зависит от выбранного потока (§3.7).
+        early = self._early_skip_check(full, index, total, track_number)
+        if early is not None:
+            return early
 
         # 2. Информация о файле + решение о сохранении (селектор потоков v0.0.2:
         # для 192/256/320 запрашивается и lossless — при наличии FLAC он станет

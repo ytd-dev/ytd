@@ -427,6 +427,37 @@ def test_download_track_conversion_error_is_track_error(
     assert list(out_dir.iterdir()) == []
 
 
+def test_q2_without_ffmpeg_keeps_native_container(
+    audio_request: FakeRequest, out_dir: Path, tmp_path: Path
+) -> None:
+    """§1.4 (решение — вариант C): без FFmpeg трек остаётся в нативном контейнере.
+
+    AGENTS.md прямо допускает поведение README: при отсутствии FFmpeg прогон не
+    прерывается, трек сохраняется как есть (`.m4a`) с предупреждением. Тест
+    фиксирует это как контракт, чтобы «гарантия MP3» случайно не стала падением.
+    """
+    client = FakeClient(request=audio_request)
+    client.responses["tracks_file_info"] = lambda track_id, **kw: make_file_info(
+        codec="aac", bitrate=192, quality="hq", track_id=track_id, client=client
+    )
+    config = make_config(output_dir=str(out_dir), quality=2, path_pattern="{artists} - {title}")
+    downloader = TrackDownloader(
+        client,
+        config,
+        cover_downloader=CoverDownloader(client, cache_dir=tmp_path / "covers"),
+        lyrics_downloader=LyricsDownloader(client),
+        converter=AudioConverter(ffmpeg_path=str(tmp_path / "no-such-ffmpeg")),
+    )
+
+    result = downloader.download_track(make_track(title="NoFfmpeg"), index=1, total=1)
+
+    assert result.status == STATUS_DOWNLOADED
+    assert result.path is not None
+    assert result.path.suffix == ".m4a"
+    assert result.path.exists()
+    assert not (out_dir / "Artist One - NoFfmpeg.mp3").exists()
+
+
 def test_download_track_keyboard_interrupt_removes_part(
     downloader: TrackDownloader, out_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -461,18 +492,38 @@ def test_skip_existing_skips_without_network(
 ) -> None:
     """--skip-existing: одинаковый stem + расширение → SKIPPED, байты не качаются.
 
-    РЕГРЕССИЯ на §3.x: проверка наличия идёт ПОСЛЕ tracks_file_info, поэтому на
-    каждый пропущенный трек тратится сетевой запрос API (для --recheck-подобных
-    прогонов по большой дискографии — лишние сотни вызовов).
+    §3.7 закрыт: имя файла не зависит от выбранного потока (в шаблоне нет
+    {bitrate}/{extension}/{extension_no_dot}), поэтому проверка наличия идёт ДО
+    tracks_file_info — на пропущенный трек не тратится ни одного запроса к API.
     """
     downloader.config.skip_existing = True
     (out_dir / "Artist One - Existing.mp3").write_bytes(b"OLD")
     result = downloader.download_track(make_track(title="Existing"), index=1, total=1)
 
     assert result.status == STATUS_SKIPPED
-    assert dl_client.call_count("tracks_file_info") == 1
+    assert dl_client.call_count("tracks_file_info") == 0
     assert audio_skipped(dl_client) is False
     assert (out_dir / "Artist One - Existing.mp3").read_bytes() == b"OLD"
+
+
+def test_skip_existing_needs_api_for_bitrate_pattern(
+    dl_client: FakeClient, out_dir: Path, tmp_path: Path
+) -> None:
+    """Шаблон с {bitrate}: имя зависит от ответа API, поэтому запрос обязателен."""
+    downloader = make_downloader(
+        dl_client,
+        out_dir,
+        tmp_path / "covers",
+        skip_existing=True,
+        path_pattern="{artists}/{bitrate}/{title}",
+    )
+    (out_dir / "Artist One" / "320").mkdir(parents=True, exist_ok=True)
+    (out_dir / "Artist One" / "320" / "Existing.mp3").write_bytes(b"OLD")
+    result = downloader.download_track(make_track(title="Existing"), index=1, total=1)
+
+    assert result.status == STATUS_SKIPPED
+    assert dl_client.call_count("tracks_file_info") == 1
+    assert (out_dir / "Artist One" / "320" / "Existing.mp3").read_bytes() == b"OLD"
 
 
 def audio_skipped(client: FakeClient) -> bool:
