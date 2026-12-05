@@ -142,9 +142,9 @@ class TrackDownloader:
         self._taken_paths: dict[str, str] = {}
         # ID альбомов, тома которых уже догрушались (prepare_track_numbers).
         self._fetched_album_ids: set = set()
-        # Содержимое посещённых каталогов: {путь: {имена без расширения}}.
+        # Содержимое посещённых каталогов: {путь: {базовое имя: фактическое имя}}.
         # --skip-existing без этого обходит папку на каждый трек (O(N²) на альбом).
-        self._listing_cache: dict[Path, set[str]] = {}
+        self._listing_cache: dict[Path, dict[str, str]] = {}
         # Кэш ответа «нужен ли ответ API для формирования имени файла».
         self._pattern_needs_selection: bool | None = None
         # Название плейлиста-источника для плейсхолдера {playlist}: задаёт
@@ -226,8 +226,17 @@ class TrackDownloader:
         """
         return full_path.stem in self._audio_stems(full_path.parent)
 
-    def _audio_stems(self, parent: Path) -> set[str]:
-        """Имена (без расширения) аудиозаписей в каталоге; кэш — на весь прогон."""
+    def _existing_audio_name(self, full_path: Path) -> str | None:
+        """Реальное имя уже скачанного файла с таким же базовым именем (для вывода)."""
+        return self._audio_stems(full_path.parent).get(full_path.stem)
+
+    def _audio_stems(self, parent: Path) -> dict[str, str]:
+        """Базовые имена аудиозаписей каталога → их фактические имена.
+
+        Кэш — на весь прогон; значение хранит полное имя, чтобы сообщение
+        «Уже существует» показывало реальный файл (`.flac`), а не плановое
+        расширение, угаданное до обращения к API.
+        """
         cached = self._listing_cache.get(parent)
         if cached is not None:
             return cached
@@ -237,9 +246,9 @@ class TrackDownloader:
             # каталог ещё не создан или недоступен — не кэшируем, чтобы
             # следующий трек того же альбома увидел появившуюся папку
             logger.debug(f"Каталог {parent} не прочитан: {e}")
-            return set()
+            return {}
         stems = {
-            entry.stem
+            entry.stem: entry.name
             for entry in entries
             if entry.is_file() and entry.suffix.lower() in AUDIO_SUFFIXES
         }
@@ -250,7 +259,7 @@ class TrackDownloader:
         """Дополняет кэш каталога свежескачанным файлом (иначе он «исчезнет» из вида)."""
         cached = self._listing_cache.get(path.parent)
         if cached is not None and path.suffix.lower() in AUDIO_SUFFIXES:
-            cached.add(path.stem)
+            cached[path.stem] = path.name
 
     def _reserve_path(self, rel_path: str, track_id: str) -> str:
         """
@@ -385,7 +394,8 @@ class TrackDownloader:
         if not self._is_already_downloaded(full_path):
             return None
 
-        print(f"[{index}/{total}] ⏭️ Уже существует: {rel_path}")
+        shown = self._existing_audio_name(full_path) or rel_path
+        print(f"[{index}/{total}] ⏭️ Уже существует: {shown}")
         return DownloadResult(
             STATUS_SKIPPED, track=full, path=full_path, message="Файл уже существует"
         )
@@ -501,9 +511,22 @@ class TrackDownloader:
         native_ext = NATIVE_EXTENSIONS.get(info.codec, ".dat")
         tmp_path = full_path.parent / (base_name + native_ext)
 
-        # Защита от перезаписи чужих файлов (если не --overwrite)
-        if tmp_path.exists() and not self.config.overwrite:
-            tmp_path = get_unique_filename(tmp_path)
+        # Защита от перезаписи чужих файлов (если не --overwrite). Проверяем и
+        # плановое имя, и нативное: при конвертации они различаются (план .flac,
+        # вход .mp4). Раньше коллизия с существующим .flac'ом не замечалась
+        # (нативного .mp4 ещё нет), ffmpeg с '-n' отказывался писать в target, и
+        # рядом оставался «сырой» контейнер .mp4 без суффикса «(1)» и без
+        # предупреждения о совпадении имён. Суффикс «(N)» берётся от коллизирующего
+        # имени, чтобы нумерация « (1)» была общей для входного и итогового файла.
+        renumbered = False
+        if not self.config.overwrite:
+            collision = full_path if full_path.exists() else (tmp_path if tmp_path.exists() else None)
+            if collision is not None:
+                unique = get_unique_filename(collision)
+                tmp_path = tmp_path.with_name(unique.stem + native_ext)
+                renumbered = True
+                print(f"  ⚠️ Совпадение имён: {collision.name} уже существует — сохраняем как "
+                      f"{unique.stem}{full_path.suffix}")
 
         # Скачивание в файл-заметку '.part': недокачанный файл не выглядит
         # как аудио (его не видят --skip-existing, --recheck и плееры), а после
@@ -545,8 +568,15 @@ class TrackDownloader:
             final_path = self.converter.convert(tmp_path, plan, overwrite=self.config.overwrite)
             if final_path != tmp_path:
                 created.append(final_path)
-            if final_path != tmp_path and final_path.exists() and final_path != full_path:
-                # после конвертации переносим в плановое имя
+            if (
+                final_path != tmp_path
+                and not renumbered
+                and final_path.exists()
+                and final_path != full_path
+            ):
+                # после конвертации переносим в плановое имя. Флаг `renumbered`
+                # пропускает перенос, если мы уже выдали файлу «(N)»: иначе
+                # get_unique_filename(full_path) увидел бы наш «(1)» и выдал «(2)».
                 target = full_path
                 if target.exists():
                     if self.config.overwrite:

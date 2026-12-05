@@ -567,6 +567,39 @@ def test_overwrite_replaces_existing_file(
     assert (out_dir / "Artist One - Again.mp3").read_bytes() != b"OLD"
 
 
+def test_existing_target_with_conversion_gets_unique_name(
+    dl_client: FakeClient,
+    out_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """РЕГРЕССИЯ (приёмка, п.3): коллизия при конвертации → « (1)», а не сырой .mp4.
+
+    План — .flac (ремукс FLAC-в-MP4), а в каталоге уже лежит такой же .flac.
+    Раньше проверка коллизии смотрела только на нативный вход (.mp4), ffmpeg
+    с '-n' отказывался писать в существующий target, и рядом оставался
+    «сырой» контейнер .mp4 без суффикса «(1)» и без предупреждения.
+    """
+    from test_converter import FakeFFmpeg
+
+    monkeypatch.setattr("subprocess.run", FakeFFmpeg())
+    dl_client.responses["tracks_file_info"] = make_file_info(
+        codec="flac-mp4", quality="lossless", bitrate=0, transport="raw", client=dl_client
+    )
+    (out_dir / "Artist One - Again.flac").write_bytes(b"OLD")
+    downloader = make_downloader(dl_client, out_dir, tmp_path / "covers", quality=2)
+
+    result = downloader.download_track(make_track(title="Again"), index=1, total=1)
+
+    assert result.status == STATUS_DOWNLOADED
+    assert (out_dir / "Artist One - Again.flac").read_bytes() == b"OLD"
+    assert (out_dir / "Artist One - Again (1).flac").exists()
+    assert not list(out_dir.glob("*.mp4"))
+    assert not list(out_dir.glob("*.part"))
+    assert "Совпадение имён" in capsys.readouterr().out
+
+
 def test_same_name_tracks_get_unique_paths(downloader: TrackDownloader, out_dir: Path) -> None:
     """Два трека с одинаковым именем не затирают друг друга."""
     a = downloader.download_track(make_track(track_id="1", title="Same"), index=1, total=2)
