@@ -21,3 +21,5 @@ proxy = ["pysocks>=1.7.1"]
 [project.scripts]
 # Это свяжет команду в терминале с точкой входа в коде
 ymd = "ymd.cli.main:main"
+[tool.setuptools.packages.find]
+include = ["ymd*"]
