@@ -2,43 +2,57 @@
 Yandex Music Downloader — загрузчик музыки с Яндекс.Музыки.
 """
 
+from ymd.api import (
+    LinkResolver,
+    create_client_from_config,
+    get_token_via_device_flow,
+    init_client,
+)
 from ymd.config import AppConfig
-from ymd.exceptions import *
 
 # Основные компоненты для удобного импорта
 from ymd.core import (
-    TrackDownloader,
     AudioConverter,
-    DownloadQuality,
     ConversionPlan,
-    FormatDetector,
-    AudioFormat,
+    DownloadQuality,
+    TrackDownloader,
 )
-
-from ymd.metadata import (
-    TagWriter,
-    CoverDownloader,
-    CoverData,
-    LyricsDownloader,
+from ymd.exceptions import (
+    AlbumNotFoundError,
+    APIError,
+    ArtistNotFoundError,
+    AuthenticationError,
+    ConversionError,
+    CoverError,
+    DownloadError,
+    FileSystemError,
+    LyricsError,
+    MetadataError,
+    PathError,
+    PlaylistNotFoundError,
+    QualityError,
+    RateLimitError,
+    ResolveError,
+    TagError,
+    TrackNotFoundError,
+    YandexMusicError,
 )
-
 from ymd.filesystem import (
-    FileNamer,
     PLACEHOLDERS,
-    sanitize_filename,
-    sanitize_path,
+    FileNamer,
     ensure_directory,
     get_unique_filename,
+    sanitize_filename,
+    sanitize_path,
+)
+from ymd.metadata import (
+    CoverData,
+    CoverDownloader,
+    LyricsDownloader,
+    TagWriter,
 )
 
-from ymd.api import (
-    init_client,
-    get_token_via_device_flow,
-    create_client_from_config,
-    LinkResolver,
-)
-
-__version__ = "0.0.2"
+__version__ = "0.0.3"
 __author__ = "Yandex Music Downloader Team"
 
 __all__ = [
@@ -49,8 +63,6 @@ __all__ = [
     "AudioConverter",
     "DownloadQuality",
     "ConversionPlan",
-    "FormatDetector",
-    "AudioFormat",
     # Metadata
     "TagWriter",
     "CoverDownloader",

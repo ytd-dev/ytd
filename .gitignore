@@ -12,3 +12,8 @@ dist/
 *.egg-info/
 __pycache__/
 *.py[cod]
+
+# Кэш инструментов проверки (pytest / mypy / ruff)
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

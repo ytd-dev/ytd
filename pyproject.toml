@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ymd"
-version = "0.0.2"
+version = "0.0.3"
 description = "YaMus Downloader"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -21,3 +21,17 @@ proxy = ["pysocks>=1.7.1"]
 [project.scripts]
 # Это свяжет команду в терминале с точкой входа в коде
 ymd = "ymd.cli.main:main"
+[tool.setuptools.packages.find]
+include = ["ymd*"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "PIE", "BLE", "PLW", "S110"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true

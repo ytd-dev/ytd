@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import sys
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Optional, Sequence, Tuple
+from typing import TYPE_CHECKING
 
 from ymd import __version__
 from ymd.config import (
@@ -21,8 +23,71 @@ from ymd.config import (
 )
 from ymd.filesystem.paths import DEFAULT_PATTERNS, SourceType
 
-# Values accepted by --compatibility-level (1 disables FLAC requests).
+# Значения accepted by --compatibility-level (1 disables FLAC requests).
 COMPATIBILITY_LEVELS = (0, 1)
+
+if TYPE_CHECKING:  # только для аннотаций: рантайм-зависимостей не добавляем
+    from _typeshed import SupportsWrite
+
+
+def banner() -> str:
+    """Первая строка справки: название, версия и разделитель.
+
+    Печатается и для ``ymd -h``, и для ``ymd`` без аргументов (argparse пишет
+    usage+ошибку в stderr), поэтому баннер не берётся из ``description`` —
+    иначе он дублировался бы под строкой ``usage:``.
+    """
+    title = (
+        f"YMD (v{__version__}) — Download tracks, albums, artists and playlists from Yandex Music."
+    )
+    # разделитель не шире терминала: на узкой консоли линия не переносится
+    width = max(40, min(shutil.get_terminal_size().columns, len(title)))
+    return f"{title}\n{'=' * width}\n\n"
+
+
+class BannerArgumentParser(argparse.ArgumentParser):
+    """``argparse.ArgumentParser``, у которого баннер — самая первая строка вывода.
+
+    ``format_help`` отвечает за ``-h``/``--help``, ``print_usage`` — за случай
+    ошибки разбора (``parser.error`` печатает usage в stderr перед текстом
+    ошибки), поэтому переопределены оба.
+    """
+
+    def format_help(self) -> str:
+        return banner() + super().format_help()
+
+    def print_usage(self, file: SupportsWrite[str] | None = None) -> None:
+        target: SupportsWrite[str] = sys.stdout if file is None else file
+        target.write(banner())
+        super().print_usage(target)
+
+
+class YmdHelpFormatter(argparse.RawDescriptionHelpFormatter):
+    """Справка с ровной правой колонкой описаний.
+
+    ``RawDescriptionHelpFormatter`` сохраняет как есть ``description``/``epilog``
+    (наши многострочные блоки с примерами), а ``max_help_position=42`` держит
+    описания в одной строке с длинными ключами вида
+    ``-q, --quality {0,1,2,192,256,320}`` и ``--cover-resolution original|N``.
+    Ширина берётся из терминала (не уже 76 и не шире 100 символов), чтобы
+    длинные help-тексты не превращались в одну простыню на широком терминале.
+    """
+
+    def __init__(
+        self,
+        prog: str,
+        indent_increment: int = 2,
+        max_help_position: int = 42,
+        width: int | None = None,
+    ) -> None:
+        if width is None:
+            width = max(76, min(shutil.get_terminal_size().columns - 2, 100))
+        super().__init__(
+            prog,
+            indent_increment=indent_increment,
+            max_help_position=max_help_position,
+            width=width,
+        )
 
 
 def _positive_int(value: str) -> int:
@@ -73,14 +138,13 @@ def _quality_arg(value: str) -> int:
 def _cover_resolution_arg(value: str) -> str:
     """Parse --cover-resolution: 'original' or a number of at least 100 pixels."""
     raw = str(value).strip()
-    if raw.lower() in ('original', 'orig'):
-        return 'original'
+    if raw.lower() in ("original", "orig"):
+        return "original"
     try:
         number = int(raw)
     except ValueError:
         raise argparse.ArgumentTypeError(
-            "cover resolution must be 'original' or a number not smaller "
-            f"than 100 (got '{value}')"
+            f"cover resolution must be 'original' or a number not smaller than 100 (got '{value}')"
         ) from None
     if number < 100:
         raise argparse.ArgumentTypeError(
@@ -115,24 +179,40 @@ def _compatibility_level_arg(value: str) -> int:
 
 def create_parser() -> argparse.ArgumentParser:
     """Create the one and only argument parser of the CLI."""
-    parser = argparse.ArgumentParser(
+    parser = BannerArgumentParser(
         prog="ymd",
-        description=f"YMD (v{__version__}) — Download tracks, albums, artists and playlists from Yandex Music.",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=(
+        formatter_class=YmdHelpFormatter,
+        description=(
             "qualities: 0 = AAC 64kbps (.m4a), 1 = AAC 192kbps (.m4a),\n"
             "2 = maximum available (FLAC remuxed to .flac when possible, MP3 otherwise),\n"
             "192/256/320 = strict MP3 at that bitrate: if the track has FLAC, the\n"
             "lossless stream is downloaded and transcoded to MP3 (CBR); a lossy\n"
-            "source is never upscaled above the bitrate the API reports.\n"
-            "\n"
+            "source is never upscaled above the bitrate the API reports."
+        ),
+        epilog=(
             "if --token is absent the YANDEX_MUSIC_TOKEN environment variable\n"
             "is used, then YANDEX_MUSIC_TOKEN from a local .env file or from\n"
             "~/.ymd/.env; when all of that is absent too the interactive Yandex\n"
             "device flow (OAuth) is started (the received token is then stored\n"
             "in ~/.ymd/.env automatically).\n"
             "\n"
-            "MP3 conversion requires FFmpeg (ffprobe for re-checking bitrates)."
+            "MP3 conversion requires FFmpeg; --recheck reads bitrates with mutagen.\n"
+            "\n"
+            "examples:\n"
+            "  one track in the best available quality: .flac when the track has a\n"
+            "  lossless stream (otherwise .mp3), with tags and an embedded cover\n"
+            "    ymd --url https://music.yandex.ru/album/16554671/track/81924969 -q 2\n"
+            "\n"
+            "  whole album as MP3 320, files already on disk are skipped, so a\n"
+            "  repeated run costs no traffic and no API calls\n"
+            "    ymd --url https://music.yandex.ru/album/24070292 -q 320 --skip-existing\n"
+            "\n"
+            "  playlist without downloading anything: only a text list of its\n"
+            "  tracks, no traffic and no tags touched\n"
+            "    ymd --playlist-id likes --list-only\n"
+            "\n"
+            "  audit the real bitrates of files already downloaded, offline\n"
+            "    ymd --recheck --dir ~/Music"
         ),
     )
 
@@ -149,12 +229,26 @@ def create_parser() -> argparse.ArgumentParser:
     sources.add_argument(
         "--url", help="link to a track, album, artist or playlist on music.yandex.ru"
     )
-    sources.add_argument("--track-id", dest="track_id", help="track ID to download")
-    sources.add_argument("--album-id", dest="album_id", help="album ID to download")
+    sources.add_argument(
+        "--track-id",
+        dest="track_id",
+        type=_positive_int,
+        metavar="ID",
+        help="numeric track ID to download (positive integer)",
+    )
+    sources.add_argument(
+        "--album-id",
+        dest="album_id",
+        type=_positive_int,
+        metavar="ID",
+        help="numeric album ID to download (positive integer)",
+    )
     sources.add_argument(
         "--artist-id",
         dest="artist_id",
-        help="all discography of the artist with this ID",
+        type=_positive_int,
+        metavar="ID",
+        help="all discography of the artist with this numeric ID (positive integer)",
     )
     sources.add_argument(
         "--playlist-id",
@@ -166,8 +260,9 @@ def create_parser() -> argparse.ArgumentParser:
         "--recheck",
         action="store_true",
         help=(
-            "scan --dir for MP3 files and write a report of their real bitrates "
-            "(ffprobe); can be used on its own, without a source"
+            "scan --dir for audio files (.mp3, .m4a, .mp4, .flac) and write a report "
+            "of their real bitrates (read with mutagen); can be used on its own, "
+            "without a source"
         ),
     )
 
@@ -221,13 +316,18 @@ def create_parser() -> argparse.ArgumentParser:
         type=_compatibility_level_arg,
         default=0,
         metavar="{0,1}",
-        help=("level 1: never request FLAC (neither with quality 2 nor with "
-              "192/256/320) and write ID3v2.3 instead of v2.4 (default: 0)"),
+        help=(
+            "level 1: never request FLAC (neither with quality 2 nor with "
+            "192/256/320) and write ID3v2.3 instead of v2.4 (default: 0)"
+        ),
     )
     group.add_argument(
         "--overwrite",
         action="store_true",
-        help="download a file even when the target path already exists",
+        help=(
+            "download a file even when the target path already exists "
+            "(ignored for tracks matched by --skip-existing, which wins)"
+        ),
     )
     group.add_argument(
         "--skip-existing",
@@ -235,7 +335,7 @@ def create_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "scan the output directory before downloading and skip every track "
-            "whose file name is already there"
+            "whose file name is already there (takes precedence over --overwrite)"
         ),
     )
     group.add_argument(
@@ -257,7 +357,10 @@ def create_parser() -> argparse.ArgumentParser:
         "--save-unavailable",
         dest="save_unavailable",
         action="store_true",
-        help="write 'unavailable_tracks_TIMESTAMP.txt' listing the skipped tracks",
+        help=(
+            "write 'unavailable_tracks_TIMESTAMP.txt' listing the skipped tracks "
+            "(with --list-only the report is built from the found tracks)"
+        ),
     )
     group.add_argument(
         "--stick-to-artist",
@@ -382,7 +485,7 @@ def create_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _load_env_token() -> Optional[str]:
+def _load_env_token() -> str | None:
     """Search YANDEX_MUSIC_TOKEN in a local .env or in the global ~/.ymd/.env.
 
     Files are read with the standard library only (no python-dotenv):
@@ -399,8 +502,8 @@ def _load_env_token() -> Optional[str]:
             try:
                 # utf-8-sig: файл, созданный Блокнотом или PowerShell, может быть
                 # с BOM — без его снятия первая строка не распознаётся как ключ
-                for line in env_path.read_text(encoding="utf-8-sig").splitlines():
-                    line = line.strip()
+                for raw in env_path.read_text(encoding="utf-8-sig").splitlines():
+                    line = raw.strip()
                     if not line or line.startswith("#"):
                         continue
                     if line.startswith("YANDEX_MUSIC_TOKEN="):
@@ -414,8 +517,8 @@ def _load_env_token() -> Optional[str]:
 
 
 def parse_args(
-    argv: Optional[Sequence[str]] = None,
-) -> Tuple[argparse.ArgumentParser, AppConfig]:
+    argv: Sequence[str] | None = None,
+) -> tuple[argparse.ArgumentParser, AppConfig]:
     """Parse ``argv`` and return the parser together with an :class:`AppConfig`.
 
     The source arguments stay optional here so that ``--recheck`` alone and

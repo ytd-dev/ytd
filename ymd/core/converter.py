@@ -13,17 +13,72 @@
   * сбой конвертации не прерывает загрузку: файл остаётся в исходном формате.
 """
 
+import contextlib
 import logging
+import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Optional
 
 from ymd.core.quality import ConversionPlan
 from ymd.exceptions import ConversionError
 from ymd.filesystem.paths import get_unique_filename
 
 logger = logging.getLogger(__name__)
+
+# FFmpeg выбирает контейнер по расширению выходного файла. Результат конвертации
+# пишется в промежуточный '<имя>.part' — расширение незнакомое, и ffmpeg 8.x
+# наотказывается угадывать формат ('Error initializing the muxer ...: Invalid
+# argument'). Поэтому контейнер задаётся явно ключом '-f' по плановому расширению.
+FFMPEG_MUXERS = {
+    ".mp3": "mp3",
+    ".flac": "flac",
+    ".m4a": "ipod",
+    ".mp4": "mp4",
+    ".aac": "adts",
+}
+
+# Команды установки для подсказки пользователю: без ffmpeg программа остаётся
+# работоспособной, но без конвертации в MP3 и ремукса FLAC (контракт README §2.1).
+FFMPEG_INSTALL_HINTS: tuple[tuple[str, str], ...] = (
+    ("Windows", "winget install Gyan.FFmpeg  (или: scoop install ffmpeg)"),
+    ("Linux (Debian/Ubuntu)", "sudo apt update && sudo apt install -y ffmpeg"),
+    ("macOS", "brew install ffmpeg"),
+)
+
+
+def ffmpeg_missing_message(reason: str | None = None) -> str:
+    """Текст предупреждения об отсутствии ffmpeg: последствия и команды установки."""
+    width = max(len(label) for label, _ in FFMPEG_INSTALL_HINTS)
+    lines = [
+        "⚠️  ffmpeg не найден — программа работает неполно:",
+        "    конвертация в MP3 и ремукс FLAC недоступны; треки будут сохранены",
+        "    в нативном формате API (.m4a/.mp4), без гарантированного .mp3/.flac.",
+        "    Скачивание продолжается, прерывать прогон не нужно.",
+    ]
+    if reason:
+        lines.append(f"    Он нужен для: {reason}.")
+    lines.append("    Установка:")
+    lines.extend(f"      {label:<{width}}  {command}" for label, command in FFMPEG_INSTALL_HINTS)
+    return "\n".join(lines)
+
+
+def _resolve_binary(path: str) -> str | None:
+    """
+    Проверяет явный путь к ffmpeg: существует ли исполняемый файл.
+
+    Запускать строку из конфигурации «как есть» нельзя: файл может быть каталогом,
+    отсутствовать или не иметь бита исполнения (тогда subprocess.run даёт
+    непонятную OSError). Имя без разделителей ищем в PATH через shutil.which.
+    """
+    candidate = Path(path)
+    if candidate.is_file():
+        try:
+            executable = os.access(candidate, os.X_OK)
+        except OSError:  # недоступная статистика (сеть, права) — считаем не исполняемым
+            executable = False
+        return str(candidate) if executable else None
+    return shutil.which(path)
 
 
 class AudioConverter:
@@ -34,21 +89,46 @@ class AudioConverter:
         ffmpeg_path: явный путь к ffmpeg (по умолчанию ищется в PATH)
     """
 
-    def __init__(self, ffmpeg_path: Optional[str] = None):
+    def __init__(self, ffmpeg_path: str | None = None):
         self._ffmpeg_path = ffmpeg_path
+        self._resolved: str | None = None
+        self._probed = False
         self._warned_missing = False
 
     @property
-    def ffmpeg_path(self) -> Optional[str]:
-        """Путь к ffmpeg (None, если не найден)."""
-        return self._ffmpeg_path or shutil.which('ffmpeg')
+    def ffmpeg_path(self) -> str | None:
+        """
+        Путь к ffmpeg (None, если не найден или не исполняется).
+
+        Результат запоминается: без этого каждый трек давал бы stat() и обход
+        PATH (а при явном пути — ещё и проверку прав), что на больших прогонах
+        превращается в тысячи лишних обращений к файловой системе.
+        """
+        if not self._probed:
+            if self._ffmpeg_path:
+                self._resolved = _resolve_binary(self._ffmpeg_path)
+            else:
+                self._resolved = shutil.which("ffmpeg")
+            self._probed = True
+        return self._resolved
 
     def ffmpeg_available(self) -> bool:
         """True, если ffmpeg доступен."""
         return self.ffmpeg_path is not None
 
-    def convert(self, input_path: Path, plan: ConversionPlan,
-                overwrite: bool = False) -> Path:
+    def warn_ffmpeg_missing(self) -> bool:
+        """Печатает предупреждение с командами установки.
+
+        Возвращает True, если ffmpeg не найден (т.е. предупреждение показано).
+        Дальнейшие convert() повторяют его только в логе: текст на прогон один.
+        """
+        if self.ffmpeg_available():
+            return False
+        print(ffmpeg_missing_message())
+        self._warned_missing = True
+        return True
+
+    def convert(self, input_path: Path, plan: ConversionPlan, overwrite: bool = False) -> Path:
         """
         Приводит файл к плану и возвращает итоговый путь.
 
@@ -76,39 +156,51 @@ class AudioConverter:
             if input_path != target:
                 if target.exists() and not overwrite:
                     target = get_unique_filename(target)
-                shutil.move(str(input_path), str(target))
+                try:
+                    shutil.move(str(input_path), str(target))
+                except OSError as e:
+                    raise ConversionError(
+                        f"Не удалось переименовать {input_path.name} в {target.name}: {e}"
+                    ) from e
             return target
 
         ffmpeg = self.ffmpeg_path
         if not ffmpeg:
-            msg = ('⚠️  ffmpeg не найден! Требуется для: '
-                   f'{plan.reason or "конвертации"}. '
-                   'Установите ffmpeg (https://ffmpeg.org) и повторите.'
-                   ' Сохраняем в исходном формате.')
+            # предупреждение — одно на прогон: его печатает ещё main() до начала
+            # закачки (warn_ffmpeg_missing), иначе пользователь узнавал бы об
+            # отсутствии ffmpeg только на первом же треке
             if not self._warned_missing:
-                print(msg)
+                print(ffmpeg_missing_message(plan.reason))
                 self._warned_missing = True
-            logger.warning('ffmpeg не найден — файл остаётся в исходном формате')
+            logger.warning("ffmpeg не найден — файл остаётся в исходном формате")
             return input_path
 
         # '-y' только когда пользователь явно разрешил перезапись (--overwrite);
-        # иначе '-n' — ffmpeg не имеет права затирать существующий target.
-        args = [ffmpeg, '-y' if overwrite else '-n', '-i', str(input_path), '-vn']
+        # иначе '-n' — ffmpeg не имеет права затирать существующий файл.
+        # FFmpeg пишет в соседний '.part', а готовый результат атомарно
+        # переставляется в target (os.replace) — см. конец метода.
+        partial = target.with_name(target.name + ".part")
+        self._cleanup_partial(partial)  # мусор от прошлого прерванного запуска
+        args = [ffmpeg, "-y" if overwrite else "-n", "-i", str(input_path), "-vn"]
 
         if plan.remux_only:
-            args += ['-map', '0:a:0', '-c:a', 'copy']
+            args += ["-map", "0:a:0", "-c:a", "copy"]
         else:
             # v0.0.2: входом может быть любой поток API — AAC/MP3 или lossless
             # FLAC (в том числе FLAC в контейнере MP4). libmp3lame с -b:a Nk
             # даёт ровно CBR; '-map_metadata 0' переносит теги исходника во
             # временный файл (финальные теги поверх пишет metadata/tags.py).
-            args += ['-c:a', 'libmp3lame']
+            args += ["-c:a", "libmp3lame"]
             if plan.target_bitrate:
-                args += ['-b:a', f'{plan.target_bitrate}k']
-            args += ['-map_metadata', '0']
-            logger.info(f'[FFmpeg] Транскодирование: {plan.ffmpeg_action()}')
+                args += ["-b:a", f"{plan.target_bitrate}k"]
+            args += ["-map_metadata", "0"]
+            logger.info(f"[FFmpeg] Транскодирование: {plan.ffmpeg_action()}")
 
-        args += [str(target)]
+        # Контейнер задаётся явно: ffmpeg не умеет угадывать его по '.part'.
+        muxer = FFMPEG_MUXERS.get(plan.output_extension)
+        if muxer:
+            args += ["-f", muxer]
+        args += [str(partial)]
 
         logger.debug(f"ffmpeg: {' '.join(args)}")
 
@@ -117,7 +209,9 @@ class AudioConverter:
         # на существующем файле с '-n' возвращает код 0 («already exists. Exiting»),
         # поэтому успех проверяем и по коду возврата, и по признаку «файл был создан
         # сейчас». Иначе чужой target остался бы, а входной файл был бы удалён зря.
-        target_existed_before = target.exists()
+        # Исключение — конвертация на месте (MP3 320 -> MP3 192): здесь target и есть
+        # наш только что скачанный вход, и «существовал до» не защищает чужой файл.
+        target_existed_before = target.exists() and target != input_path
 
         try:
             result = subprocess.run(
@@ -125,42 +219,58 @@ class AudioConverter:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 timeout=600,
+                check=False,  # код возврата разбирается ниже: нужен '.part', а не исключение
             )
         except subprocess.TimeoutExpired:
-            logger.error('ffmpeg: превышен таймаут конвертации')
-            if not target_existed_before:
-                self._cleanup_partial(target)
+            logger.error("ffmpeg: превышен таймаут конвертации")
+            self._cleanup_partial(partial)
             return input_path
         except OSError as e:
-            logger.error(f'ffmpeg: не удалось запустить процесс: {e}')
-            if not target_existed_before:
-                self._cleanup_partial(target)
+            logger.error(f"ffmpeg: не удалось запустить процесс: {e}")
+            self._cleanup_partial(partial)
             return input_path
+        except BaseException:
+            # Ctrl+C внутри ffmpeg: в целевой папке не должен оставаться
+            # ни частичный '.part', ни недописанный целевой файл (§1.3).
+            self._cleanup_partial(partial)
+            raise
 
-        conversion_ok = (result.returncode == 0 and target.exists()
-                         and target.stat().st_size > 0)
+        conversion_ok = result.returncode == 0 and partial.exists() and partial.stat().st_size > 0
         if conversion_ok and target_existed_before and not overwrite:
-            # ffmpeg с '-n' ничего не писал (rc может быть и 0) — это не успех.
+            # Пользователь не разрешил перезапись — чужой target не трогаем.
             conversion_ok = False
 
         if not conversion_ok:
             if target_existed_before and not overwrite:
-                logger.warning(f'ffmpeg: целевой файл уже существует, не перезаписываем: {target}')
-                print(f'  ⚠️ Файл уже существует (без --overwrite не перезаписываем): '
-                      f'{target.name}, оставляем исходник {input_path.name}')
+                logger.warning(f"ffmpeg: целевой файл уже существует, не перезаписываем: {target}")
+                print(
+                    f"  ⚠️ Файл уже существует (без --overwrite не перезаписываем): "
+                    f"{target.name}, оставляем исходник {input_path.name}"
+                )
             else:
-                stderr = (result.stderr or b'').decode('utf-8', 'replace')
+                stderr = (result.stderr or b"").decode("utf-8", "replace")
                 logger.error(f"ffmpeg завершися с ошибкой {result.returncode}: {stderr[-400:]}")
-                print(f'  ⚠️  Конвертация не удалась, сохраняем в исходном формате: {input_path.name}')
-            if not target_existed_before:
-                self._cleanup_partial(target)
+                print(
+                    f"  ⚠️  Конвертация не удалась, сохраняем в исходном формате: {input_path.name}"
+                )
+            self._cleanup_partial(partial)
             return input_path
 
-        # Успех — удаляем исходник
+        # Успех: частичный файл становится целевым одной атомарной операцией.
+        # Пока ffmpeg писал, целевого файла не существовало — читатель (плеер,
+        # --skip-existing, --recheck) не может увидеть половину работы.
         try:
-            input_path.unlink()
-        except OSError:
-            pass
+            os.replace(partial, target)
+        except OSError as e:
+            self._cleanup_partial(partial)
+            raise ConversionError(f"Не удалось завершить конвертацию в {target}: {e}") from e
+
+        # Успех — удаляем исходник. При конвертации на месте (input_path == target)
+        # исходник и есть результат: os.replace уже записал туда новый поток, и
+        # unlink() удал бы только что готовый файл.
+        if input_path != target:
+            with contextlib.suppress(OSError):
+                input_path.unlink()
 
         logger.debug(f"Конвертировано: {input_path.name} → {target.name}")
         return target
@@ -168,10 +278,9 @@ class AudioConverter:
     def _cleanup_partial(self, path: Path) -> None:
         """Удаляет незавершённый выходной файл."""
         try:
-            if path.exists():
-                path.unlink()
-        except OSError:
-            pass
+            path.unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning(f"Не удалось удалить {path}: {e}")
 
     def ensure_ffmpeg(self) -> None:
         """
@@ -182,6 +291,6 @@ class AudioConverter:
         """
         if not self.ffmpeg_available():
             raise ConversionError(
-                'ffmpeg не найден в PATH. Установите ffmpeg (https://ffmpeg.org) — '
-                'он требуется для конвертации в MP3 и ремукса FLAC.'
+                "ffmpeg не найден в PATH. Установите ffmpeg (https://ffmpeg.org) — "
+                "он требуется для конвертации в MP3 и ремукса FLAC."
             )

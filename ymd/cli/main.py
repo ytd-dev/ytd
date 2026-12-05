@@ -2,21 +2,21 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sys
-from typing import List, Optional, Sequence
+from collections.abc import Sequence
 
-from yandex_music import Album, Artist, ArtistAlbums, Playlist, Track
+from yandex_music import Album, Artist, ArtistAlbums, Track
 
 from ymd import __version__
 from ymd.api.client import create_client_from_config
 from ymd.api.resolver import (
     AlbumsSource,
     LinkResolver,
-    LikedPlaylist,
     ResolvedSource,
-    TrackListSource,
 )
+from ymd.cli.parser import parse_args
 from ymd.config import AppConfig
 from ymd.core.downloader import (
     TrackDownloader,
@@ -42,8 +42,6 @@ from ymd.filesystem.paths import (
     select_default_pattern,
 )
 
-from ymd.cli.parser import parse_args
-
 logger = logging.getLogger("ymd")
 
 EXIT_SUCCESS = 0
@@ -60,10 +58,12 @@ def _configure_stdio() -> None:
     UTF-8 с errors='replace' таких падений не допускает.
     """
     for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8", errors="replace")
-        except (AttributeError, ValueError, OSError):  # нестандартный поток — не страшно
-            pass
+        # reconfigure есть не у всех потоков (заменённый sys.stdout в тестах)
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        with contextlib.suppress(ValueError, OSError):  # нестандартный поток — не страшно
+            reconfigure(encoding="utf-8", errors="replace")
 
 
 def _setup_logging(config: AppConfig) -> None:
@@ -86,6 +86,7 @@ def _fail(exc: BaseException, config: AppConfig, *, prefix: str = "ОШИБКА"
 
 
 # --------------------------------------------------------------- source
+
 
 def _source_provided(config: AppConfig) -> bool:
     """True when one of the source keys (--url/--track-id/...) is set."""
@@ -126,14 +127,13 @@ def _resolve_source(config: AppConfig, client) -> ResolvedSource:
     if config.url:
         return resolver.resolve_source(config.url)
     if config.track_id is not None:
-        return ResolvedSource(resolver.resolve_track_id(config.track_id),
-                              SourceType.TRACK)
+        return ResolvedSource(resolver.resolve_track_id(config.track_id), SourceType.TRACK)
     if config.album_id is not None:
-        return ResolvedSource(resolver.resolve_album_id(config.album_id),
-                              SourceType.ALBUM)
+        return ResolvedSource(resolver.resolve_album_id(config.album_id), SourceType.ALBUM)
     if config.artist_id is not None:
-        return ResolvedSource(resolver.resolve_artist_id(config.artist_id),
-                              SourceType.ARTIST_DISCOGRAPHY)
+        return ResolvedSource(
+            resolver.resolve_artist_id(config.artist_id), SourceType.ARTIST_DISCOGRAPHY
+        )
     if config.playlist_id is not None:
         return resolver.resolve_playlist_source(config.playlist_id)
     return ResolvedSource(None, SourceType.ALBUM)
@@ -149,8 +149,7 @@ def _apply_path_pattern(config: AppConfig, resolved: ResolvedSource) -> None:
     """
     if config.path_pattern is None:
         config.path_pattern = select_default_pattern(resolved.source_type)
-        label = SOURCE_TYPE_LABELS.get(resolved.source_type,
-                                       str(resolved.source_type))
+        label = SOURCE_TYPE_LABELS.get(resolved.source_type, str(resolved.source_type))
         print(f"Шаблон пути выбран по типу источника ({label}):")
     else:
         print("Шаблон пути (указан пользователем):")
@@ -159,7 +158,8 @@ def _apply_path_pattern(config: AppConfig, resolved: ResolvedSource) -> None:
 
 # ------------------------------------------------------------- collection
 
-def _playlist_items(source: object) -> Optional[List]:
+
+def _playlist_items(source: object) -> list | None:
     """List of tracks carried by a playlist-like object (duck-typed)."""
     if not (hasattr(source, "tracks") or hasattr(source, "list")):
         return None
@@ -169,7 +169,7 @@ def _playlist_items(source: object) -> Optional[List]:
     return [t for t in (items or []) if t is not None]
 
 
-def collect_tracks(source: object, downloader) -> List:
+def collect_tracks(source: object, downloader) -> list:
     """Expand any resolved source into the flat list of tracks to download."""
     if source is None:
         return []
@@ -184,19 +184,21 @@ def collect_tracks(source: object, downloader) -> List:
     if isinstance(source, ArtistAlbums):
         albums = getattr(source, "albums", None) or []
         artist = getattr(source, "artist", None)
-        return _tracks_of_albums(
-            list(albums), downloader, artist_id=getattr(artist, "id", None)
-        )
+        return _tracks_of_albums(list(albums), downloader, artist_id=getattr(artist, "id", None))
 
     # Подкасты артиста (AlbumsSource): тот же поток, что и дискография.
     if isinstance(source, AlbumsSource):
         return _tracks_of_albums(
-            list(source.albums or []), downloader,
+            list(source.albums or []),
+            downloader,
             artist_id=getattr(getattr(source, "artist", None), "id", None),
         )
 
     if isinstance(source, Album):
-        return downloader.album_tracks(source, apply_filters=True)
+        # Прямой источник «альбом» (--album-id / ссылка на альбом):
+        # --only-music и --stick-to-artist описаны для источника «артист» и здесь
+        # могут отсечь все треки явно указанного релиза.
+        return downloader.album_tracks(source, apply_filters=False)
 
     items = _playlist_items(source)
     if items is not None:
@@ -213,23 +215,22 @@ def collect_tracks(source: object, downloader) -> List:
     raise ResolveError(f"Не удалось понять, что именно удалось найти: {source!r}")
 
 
-def _tracks_of_albums(albums: Sequence, downloader, artist_id=None) -> List:
+def _tracks_of_albums(albums: Sequence, downloader, artist_id=None) -> list:
     """Collect tracks of several albums (artist discography flow)."""
-    tracks: List = []
+    tracks: list = []
     for album in albums:
-        tracks.extend(
-            downloader.album_tracks(album, apply_filters=True, artist_id=artist_id)
-        )
+        tracks.extend(downloader.album_tracks(album, apply_filters=True, artist_id=artist_id))
     return tracks
 
 
 # ---------------------------------------------------------------- reports
 
+
 def _run_recheck(config: AppConfig) -> int:
-    """--recheck: scan --dir for MP3 files and report their real bitrates."""
+    """--recheck: scan --dir for audio files (mp3/m4a/mp4/flac) and report real bitrates."""
     groups = recheck_bitrates(config.output_dir)
     if not groups:
-        print("MP3-файлы не найдены")
+        print("Аудиофайлы не найдены")
         return EXIT_SUCCESS
     write_bitrate_report(groups, config.output_dir)
     return EXIT_SUCCESS
@@ -237,7 +238,26 @@ def _run_recheck(config: AppConfig) -> int:
 
 # ------------------------------------------------------------------- main
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+
+def _warn_if_ffmpeg_needed(config: AppConfig, downloader, has_source: bool) -> None:
+    """Одно предупреждение об отсутствии ffmpeg — ещё до первой закачки.
+
+    Показываем его в шапке, а не на первом треке с конвертацией: пользователь
+    должен видеть, что .mp3/.flac в этом прогоне не получится, до того как
+    потрачен трафик. Прогон при этом НЕ прерывается (контракт AGENTS.md и
+    README §2.1): файлы останутся в нативном контейнере API.
+    """
+    if config.list_only or (config.recheck and not has_source):
+        # --list-only ничего не пишет в аудио, самостоятельный --recheck
+        # работает через mutagen и ffmpeg не трогает
+        return
+    if config.quality not in (2, 192, 256, 320) and not config.force_mp3:
+        # -q 0/1 без --force-mp3 сохраняют AAC как есть — конвертация не нужна
+        return
+    downloader.converter.warn_ffmpeg_missing()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
     """Run the downloader application. Returns the process exit code."""
     _configure_stdio()
     parser, config = parse_args(argv)
@@ -272,18 +292,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # Качество печатается до закачки: это страховка от ситуаций, когда флаг
         # -q не дошёл до программы (например ссылка с & без кавычек в cmd/bash —
         # оболочка режет командную строку, и запуск уходит с -q 0 по умолчанию).
-        quality_note = mode_description(config.quality, config.force_mp3,
-                                        config.compatibility_level)
+        quality_note = mode_description(
+            config.quality, config.force_mp3, config.compatibility_level
+        )
         print(f"Качество: {quality_note}")
 
         client = create_client_from_config(config)
         downloader = TrackDownloader(client, config)
+        _warn_if_ffmpeg_needed(config, downloader, has_source)
 
         resolved = _resolve_source(config, client)
         _apply_path_pattern(config, resolved)
         # {playlist}: название источника-плейлиста прокидывается в загрузчик
         # (FileNamer очистит недопустимые символы при форматировании пути).
-        downloader.playlist_title = resolved.playlist_title or ''
+        downloader.playlist_title = resolved.playlist_title or ""
 
         tracks = collect_tracks(resolved.source, downloader)
 
@@ -296,15 +318,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if config.list_only:
             path = save_tracks_list(tracks, config.output_dir)
             print(f"Список сохранён: {path}")
+            if config.save_unavailable:
+                # При --list-only закачки нет, поэтому список недоступных
+                # составляется по флагам API (available/error).
+                downloader.mark_unavailable(tracks)
+                report_path = downloader.save_unavailable_report()
+                if report_path is not None:
+                    print(f"Список недоступных треков сохранён: {report_path}")
             return EXIT_SUCCESS
 
         stats = downloader.download_tracks(tracks)
         stats.print_summary()
 
         if config.save_unavailable:
-            path = downloader.save_unavailable_report()
-            if path is not None:
-                print(f"Список недоступных треков сохранён: {path}")
+            report_path = downloader.save_unavailable_report()
+            if report_path is not None:
+                print(f"Список недоступных треков сохранён: {report_path}")
 
         rc = EXIT_SUCCESS if getattr(stats, "errors", 0) == 0 else EXIT_ERROR
 
