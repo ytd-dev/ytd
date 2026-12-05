@@ -30,7 +30,13 @@ from factories import (
     mp3_bytes,
 )
 from yandex_music import Track
-from yandex_music.exceptions import NetworkError
+from yandex_music.exceptions import (
+    BadRequestError,
+    NetworkError,
+    NotFoundError,
+    TimedOutError,
+    UnauthorizedError,
+)
 
 from ymd.config import AppConfig
 from ymd.core.converter import AudioConverter
@@ -43,7 +49,7 @@ from ymd.core.downloader import (
     build_track_numbers,
     save_tracks_list,
 )
-from ymd.exceptions import ConversionError, DownloadError
+from ymd.exceptions import AuthenticationError, ConversionError, DownloadError
 from ymd.metadata.covers import CoverDownloader
 from ymd.metadata.lyrics import LyricsDownloader
 
@@ -341,6 +347,67 @@ def test_download_track_write_error_removes_part(
     assert result.status == STATUS_ERROR
     assert "Ошибка записи файла" in result.message
     assert not list(out_dir.glob("*.part"))
+
+
+def test_download_track_file_info_network_error_is_error(
+    downloader: TrackDownloader, dl_client: FakeClient
+) -> None:
+    """
+    Сетевой сбой в tracks_file_info → ERROR, а не UNAVAILABLE.
+
+    Раньше NetworkError внутри селектора проглатывался и трек попадал в
+    «недоступные»: прогон завершался с кодом 0 при полностью мёртвой сети.
+    """
+    dl_client.responses["tracks_file_info"] = NetworkError("connection reset")
+    result = downloader.download_track(make_track(title="NetFail"), index=1, total=1)
+
+    assert result.status == STATUS_ERROR
+    assert "Ошибка запроса информации о файле" in result.message
+    assert downloader.unavailable_tracks == []
+
+
+def test_download_track_file_info_timeout_is_error(
+    downloader: TrackDownloader, dl_client: FakeClient
+) -> None:
+    dl_client.responses["tracks_file_info"] = TimedOutError()
+    result = downloader.download_track(make_track(title="Slow"), index=1, total=1)
+    assert result.status == STATUS_ERROR
+    assert downloader.unavailable_tracks == []
+
+
+def test_download_track_file_info_auth_error_raises(
+    downloader: TrackDownloader, dl_client: FakeClient
+) -> None:
+    """401/403 — сломанная авторизация: прогон прерывается, а не «трек недоступен»."""
+    dl_client.responses["tracks_file_info"] = UnauthorizedError("401")
+    with pytest.raises(AuthenticationError):
+        downloader.download_track(make_track(title="Auth"), index=1, total=1)
+
+
+@pytest.mark.parametrize(
+    "error", [NotFoundError("404"), BadRequestError("400")], ids=["404", "400"]
+)
+def test_download_track_file_info_api_rejection_is_unavailable(
+    downloader: TrackDownloader, dl_client: FakeClient, error: Exception
+) -> None:
+    """404/400 — ответ API: у трека нет файла, это настоящая недоступность."""
+    dl_client.responses["tracks_file_info"] = error
+    result = downloader.download_track(make_track(title="NoFile"), index=1, total=1)
+
+    assert result.status == STATUS_UNAVAILABLE
+    assert downloader.unavailable_tracks
+
+
+def test_download_tracks_network_failure_exit_code_is_error(
+    downloader: TrackDownloader, dl_client: FakeClient
+) -> None:
+    """Сеть легла: в статистике ошибки, поэтому main завершится с кодом 1."""
+    dl_client.responses["tracks_file_info"] = NetworkError("no route to host")
+    stats = downloader.download_tracks([make_track(title="A"), make_track(title="B")])
+
+    assert stats.errors == 2
+    assert stats.unavailable == 0
+    assert stats.total == 2
 
 
 def test_download_track_conversion_error_is_track_error(

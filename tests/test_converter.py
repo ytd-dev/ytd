@@ -7,6 +7,7 @@ ffmpeg не запускается: subprocess.run подменяется зап
 """
 
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -301,6 +302,9 @@ def test_transcode_arguments(tmp_path: Path, converter: AudioConverter, ffmpeg: 
     # ffmpeg пишет в соседний '.part' — готовый файл появляется одной
     # атомарной операцией (os.replace), без частичного target
     assert args[-1] == str(tmp_path / "track.mp3.part")
+    # расширение '.part' ffmpeg не распознаёт, поэтому контейнер задан явно
+    assert args[args.index("-f") : args.index("-f") + 2] == ["-f", "mp3"]
+    assert args.index("-f") < len(args) - 1
     assert (tmp_path / "track.mp3").read_bytes() == b"x" * 1024
     assert not (tmp_path / "track.mp3.part").exists()
     assert not src.exists()  # успех — исходник удалён
@@ -336,7 +340,30 @@ def test_remux_arguments(tmp_path: Path, converter: AudioConverter, ffmpeg: Fake
     assert args[args.index("-map") : args.index("-map") + 4] == ["-map", "0:a:0", "-c:a", "copy"]
     assert "-b:a" not in args
     assert "libmp3lame" not in args
+    assert args[args.index("-f") : args.index("-f") + 2] == ["-f", "flac"]
     assert not src.exists()
+
+
+@pytest.mark.parametrize(
+    ("extension", "muxer"),
+    [(".mp3", "mp3"), (".flac", "flac"), (".m4a", "ipod"), (".mp4", "mp4")],
+)
+def test_output_format_is_explicit_for_part_file(
+    tmp_path: Path,
+    converter: AudioConverter,
+    ffmpeg: FakeFFmpeg,
+    extension: str,
+    muxer: str,
+) -> None:
+    """'-f' обязателен: ffmpeg 8.x не угадывает контейнер по расширению '.part'."""
+    src = tmp_path / "track.m4a"
+    src.write_bytes(b"aac")
+
+    converter.convert(src, replace(plan_transcode(192), output_extension=extension))
+
+    args = ffmpeg.last_args
+    assert args[-3:-1] == ["-f", muxer]
+    assert args[-1].endswith(".part")
 
 
 def test_overwrite_flag_controls_y_n(
@@ -587,3 +614,83 @@ def test_target_absent_while_ffmpeg_runs(
 
     assert converter.convert(src, plan_transcode()) == tmp_path / "t.mp3"
     assert seen == [False]
+
+
+# --------------------------------------------------------------------------- #
+#  Конвертация «на месте»: MP3 320 -> MP3 192 (target == input)
+# --------------------------------------------------------------------------- #
+
+
+def plan_in_place(bitrate: int = 192) -> ConversionPlan:
+    """План транскода MP3 в MP3: целевое расширение совпадает с исходным."""
+    return ConversionPlan(
+        should_convert=True,
+        output_extension=".mp3",
+        target_codec="mp3",
+        target_bitrate=bitrate,
+        remux_only=False,
+        source_container="mp3",
+        source_codec="mp3",
+        source_bitrate=320,
+        reason="понижение битрейта",
+    )
+
+
+def test_in_place_transcode_keeps_result(
+    tmp_path: Path, converter: AudioConverter, ffmpeg: FakeFFmpeg
+) -> None:
+    """
+    input_path == target: результат не должен быть удалён вместе с «исходником».
+
+    Прежний код после успешного ffmpeg безусловно удалял input_path, то есть
+    стирал только что готовый MP3: трек помечался скачанным, а файла не было.
+    """
+    src = tmp_path / "t.mp3"
+    src.write_bytes(b"native320")
+
+    out = converter.convert(src, plan_in_place(), overwrite=False)
+
+    assert out == src
+    assert src.exists(), "конвертация на месте удалила готовый файл"
+    assert src.read_bytes() == b"x" * 1024
+    assert list(tmp_path.glob("*.part")) == []
+    assert ffmpeg.last_args[-1] == str(tmp_path / "t.mp3.part")
+
+
+def test_in_place_transcode_exists_before_is_not_a_blocker(
+    tmp_path: Path, converter: AudioConverter, ffmpeg: FakeFFmpeg
+) -> None:
+    """«Файл уже существует» не срабатывает, когда это наш собственный вход."""
+    src = tmp_path / "t.mp3"
+    src.write_bytes(b"native320")
+
+    assert converter.convert(src, plan_in_place(), overwrite=False) == src
+    assert not (tmp_path / "t (1).mp3").exists()
+
+
+def test_in_place_transcode_failure_keeps_source(
+    tmp_path: Path, converter: AudioConverter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Неудачный транскод на месте обязан сохранить исходный файл нетронутым."""
+    monkeypatch.setattr("subprocess.run", FakeFFmpeg(returncode=1))
+    src = tmp_path / "t.mp3"
+    src.write_bytes(b"native320")
+
+    assert converter.convert(src, plan_in_place()) == src
+    assert src.read_bytes() == b"native320"
+    assert list(tmp_path.glob("*.part")) == []
+
+
+def test_foreign_target_is_still_protected(
+    tmp_path: Path, converter: AudioConverter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Чужой target (другой файл, не вход) без --overwrite остаётся в покое."""
+    monkeypatch.setattr("subprocess.run", FakeFFmpeg(returncode=0))
+    src = tmp_path / "in.m4a"
+    src.write_bytes(b"native")
+    target = tmp_path / "in.mp3"
+    target.write_bytes(b"foreign")
+
+    assert converter.convert(src, plan_in_place()) == src
+    assert target.read_bytes() == b"foreign"
+    assert src.exists()

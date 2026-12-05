@@ -12,11 +12,10 @@ from pathlib import Path
 from typing import Any
 
 import yandex_music.exceptions
-from yandex_music import Client, Track
+from yandex_music import Client, FileDownloadInfo, Track
 
 from ymd.config import AppConfig
 from ymd.core.converter import AudioConverter
-from ymd.core.formats import FormatDetector
 from ymd.core.quality import (
     NATIVE_EXTENSIONS,
     ConversionPlan,
@@ -37,6 +36,12 @@ from ymd.metadata.lyrics import LyricsDownloader
 from ymd.metadata.tags import TagWriter
 
 logger = logging.getLogger(__name__)
+
+# Размер страницы пагинации артиста (API отдаёт не больше).
+ALBUMS_PAGE_SIZE = 100
+
+# Расширения, которые считаются «уже скачанным треком» для --skip-existing.
+AUDIO_SUFFIXES = (".mp3", ".m4a", ".flac", ".mp4")
 
 STATUS_DOWNLOADED = "downloaded"
 STATUS_SKIPPED = "skipped"
@@ -121,7 +126,6 @@ class TrackDownloader:
         self.cover_downloader = cover_downloader or CoverDownloader(client)
         self.lyrics_downloader = lyrics_downloader or LyricsDownloader(client)
         self.namer = FileNamer(unsafe_path=config.unsafe_path)
-        self.format_detector = FormatDetector()
 
         self.unavailable_tracks: list[Track] = []
         # Сквозные номера треков многодисковых релизов: {id трека: номер 1..N}.
@@ -133,6 +137,9 @@ class TrackDownloader:
         self._taken_paths: dict[str, str] = {}
         # ID альбомов, тома которых уже догрушались (prepare_track_numbers).
         self._fetched_album_ids: set = set()
+        # Содержимое посещённых каталогов: {путь: {имена без расширения}}.
+        # --skip-existing без этого обходит папку на каждый трек (O(N²) на альбом).
+        self._listing_cache: dict[Path, set[str]] = {}
         # Название плейлиста-источника для плейсхолдера {playlist}: задаёт
         # cli/main.py из ResolvedSource.playlist_title (см. api/resolver.py).
         # Вне плейлистов пусто — {playlist} раскрывается в пустую строку.
@@ -205,19 +212,38 @@ class TrackDownloader:
         без рекурсивного обхода всего --dir: раньше трек пропускался, если
         такое же имя встречалось в любой другой папке дискографии, из-за чего
         многодисковые и однотипные релизы терялись.
+
+        Список каталога читается один раз на директорию и держится в памяти:
+        для альбома на 30 треков это 1 обход вместо 30 (на сетевом диске
+        разницу видно особенно отчётливо).
         """
-        parent = full_path.parent
-        base_name = full_path.stem
-        if not parent.is_dir():
-            return False
-        for candidate in parent.iterdir():
-            if (
-                candidate.is_file()
-                and candidate.suffix.lower() in (".mp3", ".m4a", ".flac", ".mp4")
-                and candidate.stem == base_name
-            ):
-                return True
-        return False
+        return full_path.stem in self._audio_stems(full_path.parent)
+
+    def _audio_stems(self, parent: Path) -> set[str]:
+        """Имена (без расширения) аудиозаписей в каталоге; кэш — на весь прогон."""
+        cached = self._listing_cache.get(parent)
+        if cached is not None:
+            return cached
+        try:
+            entries = list(parent.iterdir())
+        except OSError as e:
+            # каталог ещё не создан или недоступен — не кэшируем, чтобы
+            # следующий трек того же альбома увидел появившуюся папку
+            logger.debug(f"Каталог {parent} не прочитан: {e}")
+            return set()
+        stems = {
+            entry.stem
+            for entry in entries
+            if entry.is_file() and entry.suffix.lower() in AUDIO_SUFFIXES
+        }
+        self._listing_cache[parent] = stems
+        return stems
+
+    def _register_downloaded(self, path: Path) -> None:
+        """Дополняет кэш каталога свежескачанным файлом (иначе он «исчезнет» из вида)."""
+        cached = self._listing_cache.get(path.parent)
+        if cached is not None and path.suffix.lower() in AUDIO_SUFFIXES:
+            cached.add(path.stem)
 
     def _reserve_path(self, rel_path: str, track_id: str) -> str:
         """
@@ -256,6 +282,47 @@ class TrackDownloader:
             counter += 1
 
     # ------------------------------------------------------------- download
+
+    def _fetch_audio(self, part_path: Path, info: FileDownloadInfo) -> int:
+        """
+        Скачивает файл в `part_path` и возвращает число записанных байтов.
+
+        Потоковая запись (порциями, через `request.stream_to`) экономит память:
+        трек на 30 МБ больше не живёт в RAM целиком, а на медленных соединениях
+        порванный поток повторяется с начала, не оставляя склейки из двух ответов.
+
+        Для `transport='encraw'` тело шифруется ключом из `key`, и библиотека
+        расшифровывает его только целиком (FileDownloadInfo.download_bytes),
+        поэтому там остаётся буфер в памяти.
+
+        Returns:
+            Размер скачанных данных в байтах (0 — сервер вернул пустое тело).
+
+        Raises:
+            yandex_music.exceptions.YandexMusicError: сетевые и HTTP-сбои.
+            OSError: ошибки записи на диск.
+        """
+        request = getattr(self.client, "request", None)
+        stream_to = getattr(request, "stream_to", None)
+        encrypted = info.transport == "encraw" and bool(info.key)
+
+        if stream_to is not None and not encrypted:
+            try:
+                with part_path.open("wb") as handle:
+                    return int(stream_to(info.url, handle, timeout=self.config.timeout))
+            except BaseException:
+                self._discard_partial([part_path])
+                raise
+
+        data = info.download_bytes(timeout=self.config.timeout)
+        if not data:
+            return 0
+        try:
+            part_path.write_bytes(data)
+        except BaseException:
+            self._discard_partial([part_path])
+            raise
+        return len(data)
 
     @staticmethod
     def _discard_partial(paths: Iterable[Path]) -> None:
@@ -324,7 +391,20 @@ class TrackDownloader:
         # для 192/256/320 запрашивается и lossless — при наличии FLAC он станет
         # источником для MP3 запрошенного битрейта).
         # Яндекс отдаёт bitrate уже в кбит/с (64/192/256/320; 0 — lossless).
-        selection = self.fetch_file_info(full)
+        # Сетевые и авторизационные сбои здесь — это ошибка трека (STATUS_ERROR ->
+        # rc=1), а не «трек недоступен» (STATUS_UNAVAILABLE -> rc=0): раньше
+        # NetworkError внутри селектора превращался в None и прогон завершался с кодом 0.
+        try:
+            selection = self.fetch_file_info(full)
+        except yandex_music.exceptions.UnauthorizedError as e:
+            raise AuthenticationError(
+                f"Авторизация отклонена при запросе информации о файле: {e}"
+            ) from e
+        except yandex_music.exceptions.YandexMusicError as e:
+            logger.warning(f"Информация о файле трека {title_line} не получена: {e}")
+            return DownloadResult(
+                STATUS_ERROR, track=full, message=f"Ошибка запроса информации о файле: {e}"
+            )
         if selection is None:
             self.unavailable_tracks.append(full)
             print(f"[{index}/{total}] 🚫 Недоступен (API не выдал ссылку): {title_line}")
@@ -359,22 +439,7 @@ class TrackDownloader:
         print(f"  API вернул: {plan.source_description()}")
         print(f"  {plan.save_action()}: {plan.output_extension} ({plan.reason})")
 
-        # 6. Скачивание байтов
-        try:
-            data = info.download_bytes(timeout=self.config.timeout)
-        except yandex_music.exceptions.UnauthorizedError as e:
-            # 401/403 — не «этот трек недоступен», а сломанная авторизация
-            # (отозванный/истёкший токен). Продолжать прогон бессмысленно:
-            # все остальные треки дадут ту же ошибку. Пробрасываем наверх.
-            raise AuthenticationError(f"Авторизация отклонена (401/403): {e}") from e
-        except yandex_music.exceptions.YandexMusicError as e:
-            logger.warning(f"Ошибка скачивания {title_line}: {e}")
-            return DownloadResult(STATUS_ERROR, track=full, message=f"Ошибка скачивания: {e}")
-
-        if not data:
-            return DownloadResult(STATUS_ERROR, track=full, message="Пустой ответ при скачивании")
-
-        # 7. Запись нативного файла и конвертация по плану
+        # 6. Скачивание сразу в '.part': тело трека не хранится в памяти целиком
         ensure_directory(full_path.parent)
         native_ext = NATIVE_EXTENSIONS.get(info.codec, ".dat")
         tmp_path = full_path.parent / (base_name + native_ext)
@@ -387,12 +452,36 @@ class TrackDownloader:
         # как аудио (его не видят --skip-existing, --recheck и плееры), а после
         # полной записи переименование в целевое имя выполняется атомарно.
         part_path = tmp_path.with_name(tmp_path.name + ".part")
+        try:
+            written = self._fetch_audio(part_path, info)
+        except yandex_music.exceptions.UnauthorizedError as e:
+            # 401/403 — не «этот трек недоступен», а сломанная авторизация
+            # (отозванный/истёкший токен). Продолжать прогон бессмысленно:
+            # все остальные треки дадут ту же ошибку. Пробрасываем наверх.
+            raise AuthenticationError(f"Авторизация отклонена (401/403): {e}") from e
+        except yandex_music.exceptions.YandexMusicError as e:
+            logger.warning(f"Ошибка скачивания {title_line}: {e}")
+            self._discard_partial([part_path])
+            return DownloadResult(STATUS_ERROR, track=full, message=f"Ошибка скачивания: {e}")
+        except OSError as e:
+            # диск кончился/права/удалённый каталог: '.part' нельзя оставлять
+            logger.warning(f"Ошибка записи {title_line}: {e}")
+            self._discard_partial([part_path])
+            return DownloadResult(STATUS_ERROR, track=full, message=f"Ошибка записи файла: {e}")
+        except BaseException:
+            self._discard_partial([part_path])
+            raise
+
+        if not written:
+            self._discard_partial([part_path])
+            return DownloadResult(STATUS_ERROR, track=full, message="Пустой ответ при скачивании")
+
+        # 7. Запись нативного файла и конвертация по плану
         # Файлы, созданные на этом шаге: при ошибке ИЛИ прерывании (Ctrl+C)
         # они должны быть удалены — иначе остаётся мусор, который следующий
         # запуск примет за скачанный трек.
         created: list[Path] = [part_path]
         try:
-            part_path.write_bytes(data)
             part_path.replace(tmp_path)  # os.replace: атомарно в пределах тома
             created = [tmp_path]
 
@@ -446,11 +535,12 @@ class TrackDownloader:
                 track_number=number,
                 compatibility_level=self.config.compatibility_level,
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — теги не критичны: файл уже скачан
             # теги — не критично: файл скачан
             logger.warning(f"Не удалось записать теги в {final_path}: {e}")
             print(f"  ⚠️ Теги не записаны: {e}")
 
+        self._register_downloaded(final_path)
         return DownloadResult(STATUS_DOWNLOADED, track=full, path=final_path)
 
     def download_tracks(
@@ -496,7 +586,7 @@ class TrackDownloader:
             return None
         try:
             cover = self.cover_downloader.download_cover(track, size=self.config.get_cover_size())
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — обложка не критична: файл скачан без неё
             logger.warning(f"Не удалось скачать обложку: {e}")
             return None
         if not cover:
@@ -672,16 +762,37 @@ class TrackDownloader:
         albums: list[Any] = []
         page = 0
         while True:
-            result = self.client.artists_direct_albums(artist_id, page=page, page_size=100)
-            if not result or not result.albums:
+            result = self.client.artists_direct_albums(
+                artist_id, page=page, page_size=ALBUMS_PAGE_SIZE
+            )
+            batch = list(getattr(result, "albums", None) or []) if result is not None else []
+            if not batch:
                 break
-            albums.extend(result.albums)
-            pager = getattr(result, "pager", None)
-            total = getattr(pager, "total", None) if pager is not None else None
-            if total is None or len(albums) >= total:
+            albums.extend(batch)
+            # Правила остановки как в resolver._paginate: пустая страница — конец;
+            # total из pager'а — конец, когда выбрано не меньше него; если же
+            # pager/total недоступны, идём до неполной страницы (иначе
+            # теряется хвост каталога артиста).
+            total = self._pager_total(result)
+            if total is not None:
+                if len(albums) >= total:
+                    break
+            elif len(batch) < ALBUMS_PAGE_SIZE:
                 break
             page += 1
         return albums
+
+    @staticmethod
+    def _pager_total(result: Any) -> int | None:
+        """Общее число элементов из pager'а ответа (None, если pager/total недоступны)."""
+        pager = getattr(result, "pager", None)
+        raw = getattr(pager, "total", None) if pager is not None else None
+        if raw is None:
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
 
     def _album_matches(self, album: Any, artist_id: int | None) -> bool:
         """Проверяет альбом фильтрами --only-music и --stick-to-artist."""
@@ -849,28 +960,50 @@ def save_tracks_list(tracks: Iterable[Track], output_dir: str) -> Path:
     return path
 
 
+def probe_bitrate(file: Path) -> int:
+    """
+    Фактический битрейт аудиофайла в кбит/с по данным mutagen.
+
+    Читается любой формат, который понимает mutagen (MP3, MP4/M4A, FLAC),
+    а не только MP3: иначе проверка качества молча игнорирует половину
+    скачанных файлов — те, что сохранены без транскода ('-q 0/1', remux FLAC).
+
+    Returns:
+        Битрейт в кбит/с; 0, если файл читается, но битрейт не определён
+        (например, lossless-поток без метаданных о размере).
+
+    Raises:
+        Exception: файл повреждён или формат не распознан.
+    """
+    import mutagen
+
+    audio = mutagen.File(str(file))
+    if audio is None or getattr(audio, "info", None) is None:
+        raise ValueError(f"формат не распознан: {file.name}")
+    bitrate = getattr(audio.info, "bitrate", 0) or 0
+    return int(bitrate // 1000)
+
+
 def recheck_bitrates(output_dir: str, threshold: int = 192) -> dict[int, list[Path]]:
     """
-    --recheck: проверяет реальные битрейты скачанных MP3 (mutagen).
+    --recheck: проверяет реальные битрейты скачанных аудиофайлов (mutagen).
 
     Args:
         output_dir: каталог с файлами
         threshold: минимальный «полноценный» битрейт для отбора (не влияет на учёт)
 
     Returns:
-        {битрейт_кбит_с: [пути]} — сгруппированные по фактическому битрейту файлы.
+        {битрейт_кбит_с: [пути]} — сгруппированные по фактическому битрейту файлы;
+        0 — битрейт не определён, -1 — файл не читается.
     """
-    from mutagen.mp3 import MP3
-
     groups: dict[int, list[Path]] = {}
     root = Path(output_dir)
-    for file in root.glob("**/*.mp3"):
+    for file in sorted(root.glob("**/*")):
+        if file.suffix.lower() not in AUDIO_SUFFIXES:
+            continue
         try:
-            audio = MP3(file)
-            # mutagen не гарантирует наличие bitrate у всех вариантов MP3
-            bitrate = getattr(audio.info, "bitrate", None) if audio.info else None
-            kbps = int(bitrate // 1000) if bitrate else 0
-        except Exception as e:
+            kbps = probe_bitrate(file)
+        except Exception as e:  # noqa: BLE001 — повреждённый файл попадает в группу «ошибка чтения»
             logger.warning(f"recheck: не удалось прочитать {file}: {e}")
             kbps = -1
         groups.setdefault(kbps, []).append(file)
@@ -883,11 +1016,14 @@ def write_bitrate_report(groups: dict[int, list[Path]], output_dir: str) -> Path
     ensure_directory(path.parent)
 
     total = sum(len(v) for v in groups.values())
-    lines = [f"Проверка битрейтов MP3-файлов: {total} файлов", ""]
+    lines = [f"Проверка битрейтов аудиофайлов: {total} файлов", ""]
     for bitrate in sorted(groups, reverse=True):
         count = len(groups[bitrate])
         bar = "█" * max(1, int(40 * count / total)) if total else ""
-        label = f"{bitrate} kbps" if bitrate >= 0 else "ошибка чтения"
+        if bitrate >= 0:
+            label = f"{bitrate} kbps" if bitrate else "битрейт не определён"
+        else:
+            label = "ошибка чтения"
         lines.append(f"  {label}: {count} файлов {bar}")
     report = "\n".join(lines)
     path.write_text(report, encoding="utf-8")

@@ -22,6 +22,7 @@ from factories import (
     make_tracks_list,
     make_user,
 )
+from yandex_music import ArtistAlbums, ArtistTracks
 
 from ymd.api.resolver import AlbumsSource, LikedPlaylist, LinkResolver, TrackListSource
 from ymd.exceptions import ResolveError
@@ -542,3 +543,106 @@ def test_source_wrappers_semantics() -> None:
     albums = AlbumsSource([make_album()], artist=make_artist())
     assert len(albums) == 1 == albums.album_count
     assert albums.artist is not None
+
+
+# --------------------------------------------------------------------------- #
+#  HTML-fallback: только через настроенный Request клиента
+# --------------------------------------------------------------------------- #
+
+HTML_STATE = (
+    b'<script>window.__INITIAL_STATE__ = '
+    b'{"playlist": {"kind": "abc123", "owner": {"login": "mylogin"}}};</script>'
+)
+
+
+def _fail_api(fake_client: FakeClient) -> None:
+    """Заводит ответы так, чтобы остался только HTML-fallback."""
+    fake_client.responses["playlist"] = yandex_music.exceptions.NotFoundError("404")
+    fake_client.responses["users_playlists_list"] = []
+
+
+def test_playlist_html_fallback_uses_client_request(
+    resolver: LinkResolver, fake_client: FakeClient
+) -> None:
+    """
+    HTML берётся через client.request, а не сырым requests.get.
+
+    Иначе --proxy, --timeout, --no-check-certificate и --tries на этом пути
+    игнорировались (в тестах сырой запрос упал бы из-за фикстуры block_network).
+    """
+    fake_client.request.handler = HTML_STATE
+    _fail_api(fake_client)
+    fake_client.responses["users_playlists"] = make_playlist()
+
+    resolver.resolve_playlist(UUID)
+
+    assert fake_client.request.urls == [f"https://music.yandex.ru/playlists/{UUID}"]
+    assert fake_client.args_of("users_playlists") == ("abc123", "mylogin")
+
+
+def test_playlist_html_fallback_network_error_is_resolve_error(
+    resolver: LinkResolver, fake_client: FakeClient
+) -> None:
+    """Сетевой сбой на fallback превращается в ResolveError, а не в «плейлист не найден» с чужой причиной."""
+    fake_client.request.handler = yandex_music.exceptions.NetworkError("proxy down")
+    _fail_api(fake_client)
+
+    with pytest.raises(ResolveError):
+        resolver.resolve_playlist(UUID)
+
+
+def test_playlist_html_fallback_bad_html_is_resolve_error(
+    resolver: LinkResolver, fake_client: FakeClient
+) -> None:
+    fake_client.request.handler = b"<html>no state here</html>"
+    _fail_api(fake_client)
+
+    with pytest.raises(ResolveError):
+        resolver.resolve_playlist(UUID)
+
+
+# --------------------------------------------------------------------------- #
+#  Пагинация без pager/total
+# --------------------------------------------------------------------------- #
+
+
+def test_artist_tracks_pagination_without_pager(
+    resolver: LinkResolver, fake_client: FakeClient
+) -> None:
+    """
+    pager/total недоступны → идём до неполной страницы.
+
+    Прежняя логика «total неизвестен → остановиться» теряла хвост каталога:
+    первая страница (100 треков) считалась последней.
+    """
+    full = [make_track(track_id=str(1000 + i)) for i in range(100)]
+    tail = [make_track(track_id="2001")]
+
+    def by_page(_artist: object, **kwargs: Any) -> Any:
+        page = int(kwargs["page"])
+        return ArtistTracks(tracks=full if page == 0 else tail, pager=None)
+
+    fake_client.responses["artists_tracks"] = by_page
+
+    source = resolver.resolve_source("https://music.yandex.ru/artist/42/tracks").source
+
+    assert len(source) == 101
+    assert fake_client.call_count("artists_tracks") == 2
+
+
+def test_artist_podcasts_pagination_without_pager(
+    resolver: LinkResolver, fake_client: FakeClient
+) -> None:
+    """Подкасты ищутся по всем страницам, даже если total не пришёл."""
+    full = [make_album(album_id=str(i), meta_type="podcast") for i in range(100)]
+    tail = [make_album(album_id="999", meta_type="podcast")]
+
+    def by_page(_artist: object, **kwargs: Any) -> Any:
+        page = int(kwargs["page"])
+        return ArtistAlbums(albums=full if page == 0 else tail, pager=None)
+
+    fake_client.responses["artists_direct_albums"] = by_page
+
+    source = resolver.resolve_source("https://music.yandex.ru/artist/42/podcasts").source
+
+    assert len(source) == 101

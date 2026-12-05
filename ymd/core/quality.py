@@ -27,7 +27,7 @@ mode_description() даёт человекочитаемое описание р
 
 import logging
 from dataclasses import dataclass
-from typing import Any, List, Optional, Tuple
+from typing import Any
 
 import yandex_music.exceptions
 
@@ -124,7 +124,7 @@ class DownloadQuality:
         return f'DownloadQuality({self.value})'
 
 
-def _get_target_bitrate(requested: Optional[int], available: Optional[int],
+def _get_target_bitrate(requested: int | None, available: int | None,
                         default: int = 256) -> int:
     """
     Подбирает целевой битрейт MP3 с учётом битрейта источника.
@@ -137,18 +137,20 @@ def _get_target_bitrate(requested: Optional[int], available: Optional[int],
         default: битрейт по умолчанию, если API его не сообщил
 
     Returns:
-        Целевой битрейт из стандартного списка Яндекса.
+        Целевой битрейт: из стандартного списка Яндекса, либо битрейт источника,
+        если он ниже всего списка (апскейл запрещён).
     """
-    if available is None:
-        # API не сообщил битрейт (например для lossless — битрейт 0/неизвестен):
-        # берём запрошенный или стандартный.
+    if available is None or available <= 0:
+        # API не сообщил битрейт (для lossless он приходит как 0): берём
+        # запрошенный или стандартный.
         if requested in MP3_BITRATES:
             return requested
         return default
 
-    # Самый большой стандартный битрейт, не превышающий источник
-    available_snapped = next((b for b in MP3_BITRATES if b <= available),
-                             min(MP3_BITRATES))
+    # Самый большой стандартный битрейт, не превышающий источник.
+    # Если источник ниже всей сетки Яндекса (например AAC 64 кбит/с), оставляем
+    # сам битрейт источника: апскейл в 128 ничего не добавляет, а файл растёт.
+    available_snapped = max((b for b in MP3_BITRATES if b <= available), default=available)
 
     if requested is None or requested == 2:
         # «Максимально доступное» — ровно то, что дал источник
@@ -177,11 +179,11 @@ class ConversionPlan:
     should_convert: bool = False
     output_extension: str = '.m4a'
     target_codec: str = ''
-    target_bitrate: Optional[int] = None
+    target_bitrate: int | None = None
     remux_only: bool = False
     source_container: str = ''
     source_codec: str = ''
-    source_bitrate: Optional[int] = None
+    source_bitrate: int | None = None
     reason: str = ''
 
     @property
@@ -238,7 +240,7 @@ class ConversionPlan:
         return f'{source} -> {codec.upper()}{bitrate}'
 
 
-def decide_quality(quality: DownloadQuality, codec: str, bitrate: Optional[int],
+def decide_quality(quality: DownloadQuality, codec: str, bitrate: int | None,
                    force_mp3: bool = False, compatibility_level: int = 0) -> ConversionPlan:
     """
     Определяет, как сохранить файл с учётом запрошенного качества и ответа API.
@@ -385,7 +387,7 @@ def decide_quality(quality: DownloadQuality, codec: str, bitrate: Optional[int],
     return plan
 
 
-def describe_available(codec: str, bitrate: Optional[int]) -> str:
+def describe_available(codec: str, bitrate: int | None) -> str:
     """Возвращает описание ответа API: 'FLAC 320kbps', 'AAC 256kbps', 'FLAC' и т.п."""
     codec = (codec or '').lower()
     _, codec_label = FILE_FORMAT_MAPPING.get(codec, ('?', codec.upper() or '?'))
@@ -436,7 +438,7 @@ def mode_description(quality, force_mp3: bool = False, compatibility_level: int 
             f'с битрейтом источника')
 
 
-def request_codecs(quality: DownloadQuality, compatibility_level: int = 0) -> List[str]:
+def request_codecs(quality: DownloadQuality, compatibility_level: int = 0) -> list[str]:
     """
     Список кодеков для подписанного запроса /get-file-info (по предпочтению).
 
@@ -455,7 +457,7 @@ def request_codecs(quality: DownloadQuality, compatibility_level: int = 0) -> Li
 
 def select_download_info(client: Any, track: Any, quality: DownloadQuality,
                          compatibility_level: int = 0,
-                         force_mp3: bool = False) -> Optional[Tuple[Any, ConversionPlan]]:
+                         force_mp3: bool = False) -> tuple[Any, ConversionPlan] | None:
     """
     Селектор потоков (v0.0.2): подписанный /get-file-info + решение о сохранении.
 
@@ -475,7 +477,12 @@ def select_download_info(client: Any, track: Any, quality: DownloadQuality,
         (download_info, ConversionPlan) — выбранный поток для загрузки и
         структура решения: целевой кодек (plan.target_codec), целевой битрейт
         (plan.target_bitrate) и флаг транскодирования (plan.should_convert);
-        None, если у трека нет файла.
+        None, если у трека нет файла (404/400 или пустой ответ API).
+
+    Raises:
+        yandex_music.exceptions.YandexMusicError: сетевые (NetworkError,
+            TimedOutError) и авторизационные (UnauthorizedError) сбои — их
+            нельзя прятать за «недоступностью» трека.
     """
     try:
         file_info = client.tracks_file_info(
@@ -484,9 +491,19 @@ def select_download_info(client: Any, track: Any, quality: DownloadQuality,
             codecs=request_codecs(quality, compatibility_level),
             transport='raw',
         )
-    except yandex_music.exceptions.YandexMusicError as e:
-        logger.error(f"tracks_file_info({track.id}) не удался: {e}")
+    except (yandex_music.exceptions.NotFoundError,
+            yandex_music.exceptions.BadRequestError) as e:
+        # 404/400 — ответ API: у трека нет файла (или он не для этого аккаунта).
+        # Это настоящая «недоступность», а не сетевой сбой.
+        logger.debug(f"tracks_file_info({track.id}): API ответил {e} — файла нет")
         return None
+    except yandex_music.exceptions.YandexMusicError as e:
+        # NetworkError / TimedOutError / UnauthorizedError: трек может быть
+        # вполне доступен, просто упала сеть или сломана авторизация.
+        # Возвращать None здесь нельзя — трек записывался бы как «недоступен»,
+        # и прогон завершился бы с кодом 0 вместо 1.
+        logger.error(f"tracks_file_info({track.id}) не удался: {e}")
+        raise
 
     if not file_info or not file_info.download_info:
         return None

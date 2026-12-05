@@ -227,10 +227,10 @@ def _tracks_of_albums(albums: Sequence, downloader, artist_id=None) -> list:
 
 
 def _run_recheck(config: AppConfig) -> int:
-    """--recheck: scan --dir for MP3 files and report their real bitrates."""
+    """--recheck: scan --dir for audio files (mp3/m4a/mp4/flac) and report real bitrates."""
     groups = recheck_bitrates(config.output_dir)
     if not groups:
-        print("MP3-файлы не найдены")
+        print("Аудиофайлы не найдены")
         return EXIT_SUCCESS
     write_bitrate_report(groups, config.output_dir)
     return EXIT_SUCCESS

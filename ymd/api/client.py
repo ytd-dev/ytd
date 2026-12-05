@@ -3,16 +3,20 @@
 отключение проверки сертификатов и Device Flow для получения токена.
 """
 
+import contextlib
 import logging
 import os
 import time
 import warnings
+from http import HTTPStatus
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
+import requests
 import yandex_music.exceptions
 from yandex_music import Client
 from yandex_music.utils.request import Request
+from yandex_music.utils.schema_mismatch import set_current_endpoint
 
 from ymd.config import AppConfig
 from ymd.exceptions import AuthenticationError
@@ -20,6 +24,10 @@ from ymd.exceptions import AuthenticationError
 logger = logging.getLogger(__name__)
 
 _INSECURE_WARNING_SHOWN = False
+
+# Размер порции при потоковой загрузке аудио: 256 KiB достаточно, чтобы
+# не гонять лишний раз системные вызовы и не держать в памяти весь трек.
+CHUNK_SIZE = 256 * 1024
 
 
 class ConfiguredRequest(Request):
@@ -31,12 +39,18 @@ class ConfiguredRequest(Request):
     Device Flow, API, обложки и прямые ссылки на файлы идут через одни и те же
     настройки (--proxy, --timeout, --no-check-certificate, --tries).
 
+    Все запросы идут через один `requests.Session`: TCP+TLS устанавливаются
+    один раз и переиспользуются (Keep-Alive). Для прогона на сотни треков это
+    снимает ~1 рукопожатие на запрос — самый заметный выигрыш в однопоточном
+    режиме, где параллелить сети нельзя.
+
     Args:
         timeout: таймаут запросов, секунд
         proxy_url: URL прокси
         tries: число попыток при сетевых ошибках (0 = бесконечно)
         retry_delay: пауза между попытками, секунд
         verify: проверять SSL-сертификаты (--no-check-certificate → False)
+        session: готовый `requests.Session` (для тестов); по умолчанию создаётся свой
     """
 
     def __init__(
@@ -46,21 +60,63 @@ class ConfiguredRequest(Request):
         tries: int = 20,
         retry_delay: float = 5,
         verify: bool = True,
+        session: requests.Session | None = None,
     ) -> None:
         super().__init__(timeout=timeout, proxy_url=proxy_url)
         self.tries = tries
         self.retry_delay = retry_delay
         self.verify = verify
+        self.session = session if session is not None else requests.Session()
+
+    # ------------------------------------------------------------------ #
+    #  HTTP-ядро
+    # ------------------------------------------------------------------ #
+
+    def _http_request(self, *args: Any, **kwargs: Any) -> requests.Response:
+        """
+        Один запрос через общий Session с сопоставлением ошибок как в библиотеке.
+
+        Повторы здесь не при чём — этим занимается вызывающий код.
+        """
+        try:
+            response = self.session.request(*args, **kwargs)
+        except requests.Timeout as e:
+            raise yandex_music.exceptions.TimedOutError() from e
+        except requests.RequestException as e:
+            raise yandex_music.exceptions.NetworkError(str(e)) from e
+
+        if not HTTPStatus.OK <= response.status_code < HTTPStatus.MULTIPLE_CHOICES:
+            # 401/403 → UnauthorizedError, 400 → BadRequestError,
+            # 404 → NotFoundError, остальное (429/5xx) → NetworkError.
+            self._handle_error_response(response.status_code, response.content)
+        return response
+
+    def _retry_sleep(self, attempt: int, error: Exception) -> None:
+        """Пауза перед повтором; при исчерпании попыток пробрасывает ошибку."""
+        if self.tries and attempt >= self.tries:
+            logger.error(f"Запрос не удался после {attempt} попыток: {error}")
+            raise error
+        logger.warning(
+            f"Сетевая ошибка (попытка {attempt}): {error}. Повтор через {self.retry_delay} с..."
+        )
+        time.sleep(self.retry_delay)
 
     def _request_wrapper(self, *args: Any, **kwargs: Any) -> bytes:
         if not self.verify:
             kwargs["verify"] = False
 
+        # set_current_endpoint и _prepare_kwargs — часть контракта библиотеки
+        # (диагностика несовпадений схемы, сериализация json, подстановка
+        # User-Agent и таймаута по умолчанию).
+        set_current_endpoint(*args[:2])
+        kwargs.setdefault("timeout", self._timeout)
+        kwargs = self._prepare_kwargs(kwargs)
+
         attempt = 0
         while True:
             attempt += 1
             try:
-                return super()._request_wrapper(*args, **kwargs)
+                return self._http_request(*args, **kwargs).content
             except (
                 yandex_music.exceptions.NotFoundError,
                 yandex_music.exceptions.BadRequestError,
@@ -74,23 +130,80 @@ class ConfiguredRequest(Request):
                 yandex_music.exceptions.NetworkError,
                 yandex_music.exceptions.TimedOutError,
             ) as e:
-                if self.tries and attempt >= self.tries:
-                    logger.error(f"Запрос не удался после {attempt} попыток: {e}")
-                    raise
-                logger.warning(
-                    f"Сетевая ошибка (попытка {attempt}): {e}. Повтор через {self.retry_delay} с..."
-                )
-                time.sleep(self.retry_delay)
+                self._retry_sleep(attempt, e)
+
+    def stream_to(
+        self, url: str, destination: BinaryIO, *, timeout: int | None = None, chunk_size: int = CHUNK_SIZE
+    ) -> int:
+        """
+        Качает url потоком в открытый бинарный файл, не держа тело в памяти.
+
+        Те же настройки, что и у остальных запросов: прокси, таймаут, проверка
+        SSL и повторы. Порванная посередине соединение — частый случай, поэтому
+        при повторе файл обрезается и качается заново с начала: на выходе не
+        может склеиться хвост одного ответа с головой другого.
+
+        Args:
+            url: прямая ссылка на файл
+            destination: открытый на запись бинарный файл (обычно '.part')
+            timeout: таймаут ожидания одной порции, секунд (по умолчанию — из настроек)
+            chunk_size: размер порции, байт
+
+        Returns:
+            Число записанных байтов.
+
+        Raises:
+            yandex_music.exceptions.YandexMusicError: сетевые и HTTP-сбои.
+            OSError: ошибки записи на диск.
+        """
+        request_kwargs: dict[str, Any] = {
+            "proxies": self.proxies,
+            "timeout": self._timeout if timeout is None else timeout,
+            "verify": self.verify,
+            "stream": True,
+        }
+        kwargs = self._prepare_kwargs(request_kwargs)
+
+        attempt = 0
+        while True:
+            attempt += 1
+            response: requests.Response | None = None
+            try:
+                response = self._http_request("GET", url, **kwargs)
+                written = 0
+                for chunk in response.iter_content(chunk_size=chunk_size):
+                    if chunk:
+                        destination.write(chunk)
+                        written += len(chunk)
+                destination.flush()
+                return written
+            except (
+                yandex_music.exceptions.NotFoundError,
+                yandex_music.exceptions.BadRequestError,
+                yandex_music.exceptions.UnauthorizedError,
+            ):
+                raise
+            except (yandex_music.exceptions.YandexMusicError, requests.RequestException) as e:
+                # недокачанные байты недопустимы: обрезаем и пробуем заново
+                try:
+                    destination.seek(0)
+                    destination.truncate(0)
+                except OSError:
+                    pass
+                self._retry_sleep(attempt, e)
+            finally:
+                if response is not None:
+                    response.close()
 
 
 def _suppress_insecure_warnings() -> None:
     """Отключает предупреждения urllib3 о непроверяемых сертификатах (один печатный вывод)."""
-    global _INSECURE_WARNING_SHOWN
+    global _INSECURE_WARNING_SHOWN  # noqa: PLW0603 — один печатный вывод на процесс
     try:
         import urllib3
 
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-    except Exception:  # pragma: no cover - urllib3 всегда есть у requests
+    except Exception:  # noqa: BLE001, S110 — предупреждения urllib3 не критичны для загрузки
         pass
     warnings.filterwarnings("ignore", message="Unverified HTTPS request")
     if not _INSECURE_WARNING_SHOWN:
@@ -210,10 +323,8 @@ def _save_token_to_user_env(token_str: str) -> None:
             os.close(fd)
 
         # На POSIX-системах выставляем права rw------- (0600)
-        try:
+        with contextlib.suppress(AttributeError, OSError):
             os.chmod(env_file, 0o600)
-        except (AttributeError, OSError):
-            pass
 
         print(f"🔒 Токен сохранён в {env_file} (последующие запуски не потребуют авторизации)")
     except OSError as e:
@@ -249,10 +360,9 @@ def get_token_via_device_flow(request: Request | None = None) -> str:
         print("3. Подтвердите вход на странице Яндекса")
         print("=" * 60 + "\n")
 
-        try:
+        # не удалось открыть браузер — код авторизации и так показан в консоли
+        with contextlib.suppress(Exception):
             webbrowser.open(url)
-        except Exception:
-            pass
 
     try:
         client = _Client(request=request) if request is not None else _Client()

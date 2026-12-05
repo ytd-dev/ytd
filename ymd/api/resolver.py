@@ -30,8 +30,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
-logger = logging.getLogger(__name__)
-
+import yandex_music.exceptions
 from yandex_music import Album, Artist, Client, Track
 
 from ymd.exceptions import ResolveError
@@ -82,6 +81,12 @@ class ResolvedSource:
 
 # Автоплейлист треков артиста: kind/playlist_uuid вида 'ar.<uuid>'
 _ARTIST_PLAYLIST_RE = re.compile(r"ar\.", re.IGNORECASE)
+
+
+logger = logging.getLogger(__name__)
+
+# Размер страницы пагинации артиста (API отдаёт не больше).
+PAGE_SIZE = 100
 
 
 class LinkResolver:
@@ -285,19 +290,10 @@ class LinkResolver:
 
         ArtistTracks отдаёт полноценные Track — догружать нечего.
         """
-        tracks: list[Any] = []
-        page = 0
-        while True:
-            result = self.client.artists_tracks(artist_id, page=page, page_size=100)
-            batch = getattr(result, "tracks", None) if result is not None else None
-            if not batch:
-                break
-            tracks.extend(batch)
-            pager = getattr(result, "pager", None)
-            total = getattr(pager, "total", None) if pager is not None else None
-            if total is None or len(tracks) >= int(total):
-                break
-            page += 1
+        tracks = self._paginate(
+            lambda page: self.client.artists_tracks(artist_id, page=page, page_size=PAGE_SIZE),
+            item="tracks",
+        )
         if not tracks:
             raise ResolveError(f"У артиста {artist_id} нет треков")
         return TrackListSource(tracks)
@@ -311,24 +307,61 @@ class LinkResolver:
         (meta_type='podcast'). Выпуски таких релизов — обычные треки, и скачиваются
         тем же путём, что и альбомы.
         """
-        albums: list[Any] = []
-        fetched = 0
+        albums = self._paginate(
+            lambda page: self.client.artists_direct_albums(
+                artist_id, page=page, page_size=PAGE_SIZE
+            ),
+            item="albums",
+        )
+        podcasts = [a for a in albums if getattr(a, "meta_type", None) == "podcast"]
+        if not podcasts:
+            raise ResolveError(f"У артиста {artist_id} нет подкастов")
+        return AlbumsSource(podcasts)
+
+    def _paginate(self, fetch: Any, *, item: str) -> list[Any]:
+        """
+        Общий обход пагинации.
+
+        `pager` есть не у всех ответов, а `pager.total` не читается (или равен 0),
+        поэтому прежняя схема «total недоступен -> остановиться на первой
+        странице» молча теряла хвост каталога. Правила остановки:
+        * пустая страница — конец в любом случае;
+        * total известен и выбрано не меньше него — конец;
+        * total недоступен — идём, пока страница не станет короче PAGE_SIZE
+          (полная страница означает, что дальше есть данные).
+
+        Args:
+            fetch: callable(page) -> ответ API
+            item: имя поля со списком элементов ('tracks' / 'albums')
+        """
+        items: list[Any] = []
         page = 0
         while True:
-            result = self.client.artists_direct_albums(artist_id, page=page, page_size=100)
-            batch = getattr(result, "albums", None) if result is not None else None
+            result = fetch(page)
+            batch = list(getattr(result, item, None) or []) if result is not None else []
             if not batch:
                 break
-            fetched += len(batch)
-            albums.extend(a for a in batch if getattr(a, "meta_type", None) == "podcast")
-            pager = getattr(result, "pager", None)
-            total = getattr(pager, "total", None) if pager is not None else None
-            if total is None or fetched >= int(total):
+            items.extend(batch)
+            total = self._pager_total(result)
+            if total is not None:
+                if len(items) >= total:
+                    break
+            elif len(batch) < PAGE_SIZE:
                 break
             page += 1
-        if not albums:
-            raise ResolveError(f"У артиста {artist_id} нет подкастов")
-        return AlbumsSource(albums)
+        return items
+
+    @staticmethod
+    def _pager_total(result: Any) -> int | None:
+        """Общее число элементов из pager'а ответа (None, если pager/total недоступны)."""
+        pager = getattr(result, "pager", None)
+        raw = getattr(pager, "total", None) if pager is not None else None
+        if raw is None:
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
 
     def _resolve_id(self, track_id: str) -> Any:
         """Совместимость со старым именем: разрешает числовой ID трека."""
@@ -375,7 +408,7 @@ class LinkResolver:
         try:
             if str(getattr(self.client, "account_uid", "") or "") == low:
                 return True
-        except Exception:
+        except Exception:  # noqa: BLE001, S110 — атрибут клиента может отсутствовать
             pass
         own = self._own_login()
         return bool(own and low == str(own).lower())
@@ -402,7 +435,7 @@ class LinkResolver:
                     if owner_login:
                         login = owner_login
                         break
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 — не удалось узнать логин: сравниваем по uid
                 logger.debug(f"Логин аккаунта через плейлисты не получен: {e}")
         self._own_login_cache = login
         return login or None
@@ -419,7 +452,7 @@ class LinkResolver:
             playlist = self.client.playlist(playlist_id)
             if playlist:
                 return playlist
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — приватный плейлист: пробуем другие способы
             # 2. Ищем среди плейлистов текущего пользователя
             last_error = e
             try:
@@ -438,12 +471,12 @@ class LinkResolver:
                             or 0
                         )
                         return self.client.users_playlists(kind, owner)
-            except Exception:
+            except Exception:  # noqa: BLE001, S110 — список плейлистов не помог: дальше HTML
                 pass
             # 3. HTML — только как последний шанс
             try:
                 return self._resolve_playlist_html(playlist_id)
-            except Exception:
+            except Exception:  # noqa: BLE001 — любой сбой поиска оформляем как ResolveError
                 raise ResolveError(
                     f"Плейлист не найден: {playlist_id} ({last_error})"
                 ) from last_error
@@ -489,26 +522,34 @@ class LinkResolver:
         for i in range(0, len(ids), 50):
             try:
                 full_tracks.extend(self.client.tracks(ids[i : i + 50]) or [])
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 — пакет треков не догружен: оставляем краткие данные
                 logger.debug(f"Пакет треков не догружен ({e}), оставляем краткие")
                 full_tracks.extend(short_tracks[i : i + 50])
 
         return LikedPlaylist(full_tracks)
 
     def _resolve_playlist_html(self, playlist_id: str) -> Any:
-        """Разрешает плейлист через HTML (крайний fallback, если API не сработал)."""
-        import json
+        """
+        Разрешает плейлист через HTML (крайний fallback, если API не сработал).
 
-        import requests
+        Запрос идёт через `client.request` — тот же объект ConfiguredRequest, что и
+        для API: иначе --proxy, --timeout, --no-check-certificate и --tries на этом
+        пути игнорировались (был сырой requests.get с жёстким timeout=15).
+        """
+        import json
 
         url = f"https://music.yandex.ru/playlists/{playlist_id}"
 
         try:
-            response = requests.get(url, timeout=15)
-            response.raise_for_status()
+            # Request.retrieve возвращает тело ответа байтами; не-2xx превращаются
+            # в исключения yandex_music (NotFoundError и т.п.) уже внутри запроса.
+            body = self.client.request.retrieve(url)
+        except yandex_music.exceptions.YandexMusicError as e:
+            raise ResolveError(f"Ошибка при HTML-загрузке плейлиста {playlist_id}: {e}") from e
 
-            html = response.text
+        html = body.decode("utf-8", errors="replace") if isinstance(body, bytes) else str(body)
 
+        try:
             match = re.search(r"window\.__INITIAL_STATE__\s*=\s*({.*?});", html, re.DOTALL)
             if match:
                 data = json.loads(match.group(1))
@@ -525,7 +566,7 @@ class LinkResolver:
 
         except ResolveError:
             raise
-        except Exception as e:
+        except (ValueError, OSError) as e:
             raise ResolveError(f"Ошибка при HTML-загрузке плейлиста {playlist_id}: {e}") from e
 
     def _find_playlist_in_state(self, obj: Any, depth: int = 0) -> dict | None:

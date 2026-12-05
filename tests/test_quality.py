@@ -123,7 +123,12 @@ def test_request_codecs_compatibility_level_1_drops_flac(value: int) -> None:
         (None, 300, 256),  # округление вниз до стандартного списка
         (320, 300, 256),  # апскейла нет
         (192, 128, 128),  # ниже источника не поднимаем
-        (192, 100, 128),  # источник вне списка → минимальный стандартный
+        (192, 100, 100),  # источник вне сетки → битрейт источника, без апскейла
+        (None, 64, 64),  # AAC/MP3 64 кбит/с не разгоняем до 128
+        (320, 64, 64),
+        (2, 64, 64),
+        (None, 0, 256),  # 0 = «битрейт не сообщается» (lossless) → стандартный
+        (320, 0, 320),
         (256, 256, 256),
     ],
 )
@@ -151,7 +156,7 @@ MATRIX = [
     (2, 'aac',      256,  False, 0, '.mp3', True,  256,  False, 'mp3'),
     (2, 'aac',      None, False, 0, '.mp3', True,  256,  False, 'mp3'),
     (2, 'mp3',      320,  False, 0, '.mp3', False, 320,  False, 'mp3'),
-    (2, 'mp3',      100,  False, 0, '.mp3', False, 128,  False, 'mp3'),
+    (2, 'mp3',      100,  False, 0, '.mp3', False, 100,  False, 'mp3'),
     (192, 'flac',   0,    False, 0, '.mp3', True,  192,  False, 'mp3'),
     (256, 'flac',   0,    False, 0, '.mp3', True,  256,  False, 'mp3'),
     (320, 'flac-mp4', 0,  False, 0, '.mp3', True,  320,  False, 'mp3'),
@@ -161,8 +166,8 @@ MATRIX = [
     (256, 'mp3',    320,  False, 0, '.mp3', True,  256,  False, 'mp3'),
     (192, 'mp3',    128,  False, 0, '.mp3', False, 128,  False, 'mp3'),
     (192, 'mp3',    128,  False, 1, '.mp3', False, 128,  False, 'mp3'),
-    (2, 'flac',     0,    False, 1, '.mp3', True,  128,  False, 'mp3'),
-    (320, 'flac',   0,    False, 1, '.mp3', True,  128,  False, 'mp3'),
+    (2, 'flac',     0,    False, 1, '.mp3', True,  256,  False, 'mp3'),
+    (320, 'flac',   0,    False, 1, '.mp3', True,  320,  False, 'mp3'),
 ]
 # fmt: on
 
@@ -224,15 +229,18 @@ def test_decide_quality_unknown_codec_falls_back_to_native_extension() -> None:
 
 def test_decide_quality_compatibility_level_1_with_zero_bitrate() -> None:
     """
-    Фактическое поведение: --compatibility-level 1 + FLAC с bitrate=0 даёт MP3 128kbps.
+    --compatibility-level 1 + FLAC с bitrate=0: битрейт 0 значит «неизвестен».
 
-    Битрейт 0 (у lossless он всегда 0) воспринимается как «источник 0 кбит/с» и
-    округляется до минимального стандартного, а не трактуется как «битрейт неизвестен».
+    У lossless-потоков Яндекс всегда отдаёт bitrate=0, поэтому ноль не может быть
+    «источником 0 кбит/с»: прежний код округлял его до минимальных 128 и резал
+    качество. Теперь 0 и None дают одинаковый стандартный 256 (или запрошенный).
     """
     zero = decide_quality(DownloadQuality(2), "flac", 0, compatibility_level=1)
-    assert zero.target_bitrate == 128
+    assert zero.target_bitrate == 256
     none_bitrate = decide_quality(DownloadQuality(2), "flac", None, compatibility_level=1)
     assert none_bitrate.target_bitrate == 256
+    requested = decide_quality(DownloadQuality(192), "flac", 0, compatibility_level=1)
+    assert requested.target_bitrate == 192
 
 
 def test_decide_quality_flac_source_flags() -> None:
@@ -418,8 +426,33 @@ def test_select_download_info_returns_none_without_file(fake_client: FakeClient)
     assert select_download_info(fake_client, make_track(), DownloadQuality(0)) is None
 
 
-def test_select_download_info_swallows_api_error(fake_client: FakeClient) -> None:
+def test_select_download_info_network_error_propagates(fake_client: FakeClient) -> None:
+    """
+    Сетевой сбой — не «трека нет»: NetworkError/TimedOutError пробрасываются,
+    иначе трек попадал в unavailable и прогон завершился бы с кодом 0.
+    """
     fake_client.responses["tracks_file_info"] = yandex_music.exceptions.NetworkError("boom")
+    with pytest.raises(yandex_music.exceptions.NetworkError):
+        select_download_info(fake_client, make_track(), DownloadQuality(2))
+
+    fake_client.responses["tracks_file_info"] = yandex_music.exceptions.TimedOutError()
+    with pytest.raises(yandex_music.exceptions.TimedOutError):
+        select_download_info(fake_client, make_track(), DownloadQuality(2))
+
+
+def test_select_download_info_auth_error_propagates(fake_client: FakeClient) -> None:
+    fake_client.responses["tracks_file_info"] = yandex_music.exceptions.UnauthorizedError("401")
+    with pytest.raises(yandex_music.exceptions.UnauthorizedError):
+        select_download_info(fake_client, make_track(), DownloadQuality(2))
+
+
+@pytest.mark.parametrize(
+    "error",
+    [yandex_music.exceptions.NotFoundError("404"), yandex_music.exceptions.BadRequestError("400")],
+)
+def test_select_download_info_api_answered_no_file(fake_client: FakeClient, error: Exception) -> None:
+    """404/400 — ответ API: у трека действительно нет файла → None (недоступен)."""
+    fake_client.responses["tracks_file_info"] = error
     assert select_download_info(fake_client, make_track(), DownloadQuality(2)) is None
 
 

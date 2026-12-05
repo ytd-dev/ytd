@@ -13,6 +13,7 @@
   * сбой конвертации не прерывает загрузку: файл остаётся в исходном формате.
 """
 
+import contextlib
 import logging
 import os
 import shutil
@@ -24,6 +25,18 @@ from ymd.exceptions import ConversionError
 from ymd.filesystem.paths import get_unique_filename
 
 logger = logging.getLogger(__name__)
+
+# FFmpeg выбирает контейнер по расширению выходного файла. Результат конвертации
+# пишется в промежуточный '<имя>.part' — расширение незнакомое, и ffmpeg 8.x
+# наотказывается угадывать формат ('Error initializing the muxer ...: Invalid
+# argument'). Поэтому контейнер задаётся явно ключом '-f' по плановому расширению.
+FFMPEG_MUXERS = {
+    ".mp3": "mp3",
+    ".flac": "flac",
+    ".m4a": "ipod",
+    ".mp4": "mp4",
+    ".aac": "adts",
+}
 
 
 def _resolve_binary(path: str) -> str | None:
@@ -54,14 +67,26 @@ class AudioConverter:
 
     def __init__(self, ffmpeg_path: str | None = None):
         self._ffmpeg_path = ffmpeg_path
+        self._resolved: str | None = None
+        self._probed = False
         self._warned_missing = False
 
     @property
     def ffmpeg_path(self) -> str | None:
-        """Путь к ffmpeg (None, если не найден или не исполняется)."""
-        if self._ffmpeg_path:
-            return _resolve_binary(self._ffmpeg_path)
-        return shutil.which("ffmpeg")
+        """
+        Путь к ffmpeg (None, если не найден или не исполняется).
+
+        Результат запоминается: без этого каждый трек давал бы stat() и обход
+        PATH (а при явном пути — ещё и проверку прав), что на больших прогонах
+        превращается в тысячи лишних обращений к файловой системе.
+        """
+        if not self._probed:
+            if self._ffmpeg_path:
+                self._resolved = _resolve_binary(self._ffmpeg_path)
+            else:
+                self._resolved = shutil.which("ffmpeg")
+            self._probed = True
+        return self._resolved
 
     def ffmpeg_available(self) -> bool:
         """True, если ffmpeg доступен."""
@@ -138,6 +163,10 @@ class AudioConverter:
             args += ["-map_metadata", "0"]
             logger.info(f"[FFmpeg] Транскодирование: {plan.ffmpeg_action()}")
 
+        # Контейнер задаётся явно: ffmpeg не умеет угадывать его по '.part'.
+        muxer = FFMPEG_MUXERS.get(plan.output_extension)
+        if muxer:
+            args += ["-f", muxer]
         args += [str(partial)]
 
         logger.debug(f"ffmpeg: {' '.join(args)}")
@@ -147,7 +176,9 @@ class AudioConverter:
         # на существующем файле с '-n' возвращает код 0 («already exists. Exiting»),
         # поэтому успех проверяем и по коду возврата, и по признаку «файл был создан
         # сейчас». Иначе чужой target остался бы, а входной файл был бы удалён зря.
-        target_existed_before = target.exists()
+        # Исключение — конвертация на месте (MP3 320 -> MP3 192): здесь target и есть
+        # наш только что скачанный вход, и «существовал до» не защищает чужой файл.
+        target_existed_before = target.exists() and target != input_path
 
         try:
             result = subprocess.run(
@@ -155,6 +186,7 @@ class AudioConverter:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 timeout=600,
+                check=False,  # код возврата разбирается ниже: нужен '.part', а не исключение
             )
         except subprocess.TimeoutExpired:
             logger.error("ffmpeg: превышен таймаут конвертации")
@@ -200,11 +232,12 @@ class AudioConverter:
             self._cleanup_partial(partial)
             raise ConversionError(f"Не удалось завершить конвертацию в {target}: {e}") from e
 
-        # Успех — удаляем исходник
-        try:
-            input_path.unlink()
-        except OSError:
-            pass
+        # Успех — удаляем исходник. При конвертации на месте (input_path == target)
+        # исходник и есть результат: os.replace уже записал туда новый поток, и
+        # unlink() удал бы только что готовый файл.
+        if input_path != target:
+            with contextlib.suppress(OSError):
+                input_path.unlink()
 
         logger.debug(f"Конвертировано: {input_path.name} → {target.name}")
         return target

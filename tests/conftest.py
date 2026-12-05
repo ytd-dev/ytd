@@ -7,6 +7,7 @@
   * Path.home() указывает во временный каталог, поэтому ~/.ymd не создаётся.
 """
 
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,9 @@ def block_network(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(requests.Session, "request", _blocked)
 
 
+_REAL_SUBPROCESS_RUN = subprocess.run
+
+
 @pytest.fixture(autouse=True)
 def block_subprocess(monkeypatch: pytest.MonkeyPatch) -> None:
     """Запрещает запуск реальных процессов (ffmpeg и т.п.)."""
@@ -41,7 +45,13 @@ def block_subprocess(monkeypatch: pytest.MonkeyPatch) -> None:
     def _blocked(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("subprocess.run должен быть замокирован в тесте")
 
-    monkeypatch.setattr("subprocess.run", _blocked)
+    monkeypatch.setattr(subprocess, "run", _blocked)
+
+
+@pytest.fixture
+def real_subprocess(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Возвращает настоящий subprocess.run — для интеграционных тестов с ffmpeg."""
+    monkeypatch.setattr(subprocess, "run", _REAL_SUBPROCESS_RUN)
 
 
 @pytest.fixture(autouse=True)

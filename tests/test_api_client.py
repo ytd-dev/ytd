@@ -143,8 +143,8 @@ def test_network_failure_becomes_authentication_error(monkeypatch: pytest.Monkey
 # --------------------------------------------------------------------------- #
 
 
-class FlakyRequest(Request):
-    """Request, бросает первые ``failures`` вызовов, потом возвращает b'ok'."""
+class FlakyRequest(ConfiguredRequest):
+    """ConfiguredRequest, у которого «HTTP-уровень» (_http_request) падает по настройкам."""
 
     def __init__(
         self,
@@ -152,32 +152,19 @@ class FlakyRequest(Request):
         failures: int = 0,
         timeout: int = 1,
         proxy_url: str | None = None,
+        tries: int = 3,
+        retry_delay: float = 1.0,
     ) -> None:
-        super().__init__(timeout=timeout, proxy_url=proxy_url)
+        super().__init__(timeout=timeout, proxy_url=proxy_url, tries=tries, retry_delay=retry_delay)
         self.exception = exception
         self.failures = failures
         self.calls = 0
 
-    def _request_wrapper(self, *args: Any, **kwargs: Any) -> bytes:
+    def _http_request(self, *args: Any, **kwargs: Any) -> Any:
         self.calls += 1
         if self.exception is not None and self.calls <= self.failures:
             raise self.exception
-        return b"ok"
-
-
-class RetryingRequest(ConfiguredRequest, FlakyRequest):
-    """Ретраи ConfiguredRequest сверху, «сбойный» уровень FlakyRequest снизу."""
-
-    def __init__(
-        self,
-        exception: BaseException,
-        failures: int = 1,
-        tries: int = 5,
-        retry_delay: float = 0,
-    ) -> None:
-        super().__init__(timeout=1, tries=tries, retry_delay=retry_delay)
-        self.exception = exception
-        self.failures = failures
+        return FakeResponse(200, b"ok")
 
 
 def flaky_request(
@@ -185,8 +172,8 @@ def flaky_request(
     failures: int = 1,
     tries: int = 5,
     retry_delay: float = 0,
-) -> RetryingRequest:
-    return RetryingRequest(exception, failures=failures, tries=tries, retry_delay=retry_delay)
+) -> FlakyRequest:
+    return FlakyRequest(exception, failures=failures, tries=tries, retry_delay=retry_delay)
 
 
 @pytest.mark.parametrize(
@@ -263,7 +250,7 @@ class FakeResponse:
         self.content = content
 
 
-def make_request(cls: type[Request] = Request, **kwargs: Any) -> Request:
+def make_request(cls: type[Request] = Request, **kwargs: Any) -> Any:
     """Request с привязанным Client — как это делает Client(token, request=...) в проде."""
     from yandex_music import Client
 
@@ -275,17 +262,24 @@ def make_request(cls: type[Request] = Request, **kwargs: Any) -> Request:
 
 @pytest.fixture
 def http(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    """Подменяет requests.request: пишет вызовы в box['calls'], отдаёт box['result']."""
+    """Подменяет Session.request: пишет вызовы в box['calls'], отдаёт box['result'].
+
+    Session, а не requests.request: ConfiguredRequest держит один объект Session
+    ради Keep-Alive (см. REVIEW.md §3.1).
+    """
     import requests
 
     box: dict[str, Any] = {
         "calls": [],
+        "sessions": [],
         "result": FakeResponse(200, b'{"result": {}}'),
         "raise": None,
     }
 
-    def fake_request(*args: Any, **kwargs: Any) -> Any:
+    def fake_request(self: Any, *args: Any, **kwargs: Any) -> Any:
         box["calls"].append((args, kwargs))
+        if id(self) not in {id(s) for s in box["sessions"]}:
+            box["sessions"].append(self)
         if box["raise"] is not None:
             raise box["raise"]
         outcome = box["result"]
@@ -296,6 +290,7 @@ def http(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
             raise outcome
         return outcome
 
+    monkeypatch.setattr(requests.Session, "request", fake_request)
     monkeypatch.setattr(requests, "request", fake_request)
     return box
 
@@ -393,6 +388,137 @@ def test_proxy_and_timeout_reach_requests(http: dict[str, Any]) -> None:
         "http": "socks5://127.0.0.1:1080",
         "https": "socks5://127.0.0.1:1080",
     }
+
+
+# --------------------------------------------------------------------------- #
+#  Keep-Alive: один Session на весь прогон (REVIEW.md §3.1)
+# --------------------------------------------------------------------------- #
+
+
+def test_single_session_reused_across_requests(http: dict[str, Any]) -> None:
+    """Все запросы одного ConfiguredRequest идут через один Session → TLS не пересогласуется."""
+    request = make_request(ConfiguredRequest, tries=1, retry_delay=0)
+
+    for _ in range(3):
+        request.get("https://api.example.com/x")
+
+    assert len(http["calls"]) == 3
+    assert len(http["sessions"]) == 1
+
+
+def test_keep_alive_header_is_set(http: dict[str, Any]) -> None:
+    request = make_request(ConfiguredRequest, tries=1, retry_delay=0)
+
+    request.get("https://api.example.com/x")
+
+    assert request.session.headers.get("Connection") == "keep-alive"
+
+
+def test_retries_stay_on_the_same_session(http: dict[str, Any], _no_sleep: list[float]) -> None:
+    http["result"] = [FakeResponse(500, b"{}"), FakeResponse(200, b'{"result": {}}')]
+    request = make_request(ConfiguredRequest, tries=3, retry_delay=0)
+
+    request._request_wrapper("get", "https://api.example.com/x", timeout=1)
+
+    assert len(http["calls"]) == 2
+    assert len(http["sessions"]) == 1
+
+
+# --------------------------------------------------------------------------- #
+#  Потоковая загрузка аудио (ConfiguredRequest.stream_to)
+# --------------------------------------------------------------------------- #
+
+
+class FakeStreamResponse:
+    def __init__(self, status_code: int, chunks: list[bytes]) -> None:
+        self.status_code = status_code
+        self.content = b""
+        self._chunks = chunks
+        self.closed = False
+
+    def iter_content(self, chunk_size: int = 1024) -> Any:
+        yield from self._chunks
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture
+def stream(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Подменяет Session.request для потоковых ответов."""
+    import requests
+
+    box: dict[str, Any] = {
+        "calls": [],
+        "chunks": [b"aaa", b"bbb", b"c"],
+        "status": 200,
+        "raise": None,
+    }
+
+    def fake_request(self: Any, *args: Any, **kwargs: Any) -> Any:
+        box["calls"].append((args, kwargs))
+        if box["raise"] is not None:
+            raise box["raise"]
+        return FakeStreamResponse(box["status"], box["chunks"])
+
+    monkeypatch.setattr(requests.Session, "request", fake_request)
+    return box
+
+
+def test_stream_to_writes_all_chunks(tmp_path: Path, stream: dict[str, Any]) -> None:
+    request = make_request(ConfiguredRequest, tries=1, retry_delay=0)
+    target = tmp_path / "track.mp3"
+
+    with open(target, "wb") as handle:
+        written = request.stream_to("https://cdn.example.com/a.mp3", handle)
+
+    assert written == 7
+    assert target.read_bytes() == b"aaabbbc"
+
+
+def test_stream_to_passes_proxy_timeout_and_verify(tmp_path: Path, stream: dict[str, Any]) -> None:
+    request = make_request(
+        ConfiguredRequest, timeout=13, proxy_url="http://127.0.0.1:8080", verify=False
+    )
+
+    with open(tmp_path / "t.mp3", "wb") as handle:
+        request.stream_to("https://cdn.example.com/a.mp3", handle)
+
+    kwargs = stream["calls"][0][1]
+    assert kwargs["timeout"] == 13
+    assert kwargs["verify"] is False
+    assert kwargs["proxies"] == {"http": "http://127.0.0.1:8080", "https": "http://127.0.0.1:8080"}
+    assert kwargs["stream"] is True
+
+
+def test_stream_to_retries_transient_failure(
+    tmp_path: Path, stream: dict[str, Any], _no_sleep: list[float]
+) -> None:
+    """Обрыв потока ретраится, а частичные данные в файл не остаются."""
+    import requests
+
+    stream["raise"] = requests.exceptions.ConnectionError("interrupted")
+    request = make_request(ConfiguredRequest, tries=3, retry_delay=0)
+    target = tmp_path / "track.mp3"
+
+    with open(target, "wb") as handle, pytest.raises(yandex_music.exceptions.NetworkError):
+        request.stream_to("https://cdn.example.com/a.mp3", handle)
+
+    assert len(stream["calls"]) == 3
+    assert target.read_bytes() == b""
+
+
+def test_stream_to_does_not_retry_404(tmp_path: Path, stream: dict[str, Any]) -> None:
+    stream["status"] = 404
+    stream["chunks"] = []
+    request = make_request(ConfiguredRequest, tries=5, retry_delay=0)
+
+    with open(tmp_path / "t.mp3", "wb") as handle, pytest.raises(
+        yandex_music.exceptions.NotFoundError
+    ):
+        request.stream_to("https://cdn.example.com/a.mp3", handle)
+
+    assert len(stream["calls"]) == 1
 
 
 # --------------------------------------------------------------------------- #

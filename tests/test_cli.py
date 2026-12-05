@@ -12,6 +12,8 @@ import pytest
 from factories import (
     FakeClient,
     flac_bytes,
+    jpeg_bytes,
+    m4a_bytes,
     make_album,
     make_playlist,
     make_track,
@@ -453,12 +455,30 @@ def test_collect_tracks_unknown_source_raises() -> None:
 def test_recheck_groups_by_bitrate(tmp_path: Path) -> None:
     write_bytes(tmp_path / "a.mp3", mp3_bytes(frames=6))
     write_bytes(tmp_path / "sub" / "b.mp3", mp3_bytes(frames=3))
-    write_bytes(tmp_path / "c.flac", flac_bytes())
 
     groups = recheck_bitrates(str(tmp_path))
 
     assert set(groups) == {128}
     assert len(groups[128]) == 2
+
+
+def test_recheck_covers_flac_and_m4a(tmp_path: Path) -> None:
+    """--recheck смотрит не только на MP3: FLAC и M4A тоже должны попадать в отчёт."""
+    write_bytes(tmp_path / "a.flac", flac_bytes())
+    write_bytes(tmp_path / "b.m4a", m4a_bytes())
+
+    groups = recheck_bitrates(str(tmp_path))
+
+    # синтетические lossless/MP4-файлы читаются, но битрейт в них не определён → группа 0
+    assert set(groups) == {0}
+    assert len(groups[0]) == 2
+
+
+def test_recheck_ignores_non_audio(tmp_path: Path) -> None:
+    write_bytes(tmp_path / "cover.jpg", jpeg_bytes())
+    write_bytes(tmp_path / "track.lrc", b"[00:00.00]text")
+
+    assert recheck_bitrates(str(tmp_path)) == {}
 
 
 def test_recheck_broken_file_grouped_as_minus_one(tmp_path: Path) -> None:
@@ -517,12 +537,13 @@ def test_main_recheck_without_source(tmp_path: Path, capsys: pytest.CaptureFixtu
     assert main(["--recheck", "--dir", str(tmp_path)]) == EXIT_SUCCESS
 
     out = capsys.readouterr().out
-    assert "MP3" in out
+    assert "битрейтов" in out
+    assert "128 kbps" in out
 
 
 def test_main_recheck_no_files(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["--recheck", "--dir", str(tmp_path)]) == EXIT_SUCCESS
-    assert "MP3-файлы не найдены" in capsys.readouterr().out
+    assert "Аудиофайлы не найдены" in capsys.readouterr().out
 
 
 def test_main_track_flow_success(
