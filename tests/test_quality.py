@@ -450,7 +450,9 @@ def test_select_download_info_auth_error_propagates(fake_client: FakeClient) -> 
     "error",
     [yandex_music.exceptions.NotFoundError("404"), yandex_music.exceptions.BadRequestError("400")],
 )
-def test_select_download_info_api_answered_no_file(fake_client: FakeClient, error: Exception) -> None:
+def test_select_download_info_api_answered_no_file(
+    fake_client: FakeClient, error: Exception
+) -> None:
     """404/400 — ответ API: у трека действительно нет файла → None (недоступен)."""
     fake_client.responses["tracks_file_info"] = error
     assert select_download_info(fake_client, make_track(), DownloadQuality(2)) is None

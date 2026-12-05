@@ -513,8 +513,9 @@ def test_stream_to_does_not_retry_404(tmp_path: Path, stream: dict[str, Any]) ->
     stream["chunks"] = []
     request = make_request(ConfiguredRequest, tries=5, retry_delay=0)
 
-    with open(tmp_path / "t.mp3", "wb") as handle, pytest.raises(
-        yandex_music.exceptions.NotFoundError
+    with (
+        open(tmp_path / "t.mp3", "wb") as handle,
+        pytest.raises(yandex_music.exceptions.NotFoundError),
     ):
         request.stream_to("https://cdn.example.com/a.mp3", handle)
 

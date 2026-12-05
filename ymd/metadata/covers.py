@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 # Размер обложки по умолчанию: 600x600 — 95 КБ против 250 КБ у 1000x1000 и
 # 2,1 МБ у оригинала, при этом для тегов и обложек в плеерах качества хватает.
-DEFAULT_COVER_SIZE = '600x600'
+DEFAULT_COVER_SIZE = "600x600"
 
 # Потолок in-memory кэша обложек. Обложка 600x600 — ~100 КБ, 1000x1000 — ~250 КБ,
 # поэтому 12 штук укладываются в пару мегабайт. Без потолка кэш хранит обложки
@@ -24,19 +24,20 @@ MAX_MEMORY_COVERS = 12
 # Яндекс отдаёт только фиксированные квадратные превью (плюс 'orig'). Если
 # запрошенного размера нет (например 500x500), API отвечает 404, а не отдаёт
 # промежуточную картинку, поэтому после запрошенного размера перебираем эти.
-COVER_FALLBACK_SIZES = ('1000x1000', '600x600', '300x300', '200x200', '100x100')
+COVER_FALLBACK_SIZES = ("1000x1000", "600x600", "300x300", "200x200", "100x100")
 
 
 @dataclass
 class CoverData:
     """Данные обложки."""
+
     data: bytes
     mime_type: str
     size: int
     hash: str
 
     @classmethod
-    def from_bytes(cls, data: bytes, mime_type: str = 'image/jpeg'):
+    def from_bytes(cls, data: bytes, mime_type: str = "image/jpeg"):
         """Создает объект CoverData из байтов."""
         return cls(
             data=data,
@@ -76,7 +77,7 @@ class CoverDownloader:
 
     def __init__(self, client: Client, cache_dir: Path | None = None):
         self.client = client
-        self.cache_dir = cache_dir or Path.home() / '.ymd' / 'covers'
+        self.cache_dir = cache_dir or Path.home() / ".ymd" / "covers"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._cache: OrderedDict[str, CoverData] = OrderedDict()
 
@@ -108,7 +109,7 @@ class CoverDownloader:
             CoverData или None, если обложка не найдена
         """
         try:
-            cover_uri = getattr(track, 'cover_uri', None)
+            cover_uri = getattr(track, "cover_uri", None)
             if not cover_uri:
                 logger.debug(f"Нет обложки для трека {track.id}")
                 return None
@@ -124,7 +125,7 @@ class CoverDownloader:
             # Проверяем файловый кэш
             cache_file = self.cache_dir / f"{cache_key}.cache"
             if use_cache and cache_file.exists():
-                with open(cache_file, 'rb') as f:
+                with open(cache_file, "rb") as f:
                     data = f.read()
                 if data:
                     cover_data = CoverData.from_bytes(data, self._detect_mime_type(data))
@@ -142,7 +143,7 @@ class CoverDownloader:
                 if use_cache:
                     self._remember(cache_key, cover_data)
                     try:
-                        with open(cache_file, 'wb') as f:
+                        with open(cache_file, "wb") as f:
                             f.write(cover_data.data)
                     except OSError as e:
                         logger.debug(f"Не удалось сохранить кэш обложки: {e}")
@@ -184,25 +185,25 @@ class CoverDownloader:
         Берётся основа cover_uri (без '%%'), поэтому все треки альбома делят одну
         запись, а разные запрошенные размеры не перекрывают друг друга.
         """
-        base = cover_uri.split('%%')[0].rstrip('/')
-        digest = hashlib.md5(f'{base}|{str(size or DEFAULT_COVER_SIZE).lower()}'.encode())
+        base = cover_uri.split("%%")[0].rstrip("/")
+        digest = hashlib.md5(f"{base}|{str(size or DEFAULT_COVER_SIZE).lower()}".encode())
         return digest.hexdigest()[:16]
 
     def _detect_mime_type(self, data: bytes) -> str:
         """Определяет MIME тип по магическим байтам."""
-        if data.startswith(b'\xFF\xD8\xFF'):
-            return 'image/jpeg'
-        if data.startswith(b'\x89PNG'):
-            return 'image/png'
-        if data.startswith(b'GIF'):
-            return 'image/gif'
-        if data.startswith(b'RIFF') and len(data) > 12 and data[8:12] == b'WEBP':
-            return 'image/webp'
-        return 'image/jpeg'  # fallback
+        if data.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if data.startswith(b"\x89PNG"):
+            return "image/png"
+        if data.startswith(b"GIF"):
+            return "image/gif"
+        if data.startswith(b"RIFF") and len(data) > 12 and data[8:12] == b"WEBP":
+            return "image/webp"
+        return "image/jpeg"  # fallback
 
     def clear_cache(self):
         """Очищает кэш обложек."""
         self._cache.clear()
-        for file in self.cache_dir.glob('*.cache'):
+        for file in self.cache_dir.glob("*.cache"):
             file.unlink()
         logger.debug("Кэш обложек очищен")

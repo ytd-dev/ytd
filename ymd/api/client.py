@@ -133,7 +133,12 @@ class ConfiguredRequest(Request):
                 self._retry_sleep(attempt, e)
 
     def stream_to(
-        self, url: str, destination: BinaryIO, *, timeout: int | None = None, chunk_size: int = CHUNK_SIZE
+        self,
+        url: str,
+        destination: BinaryIO,
+        *,
+        timeout: int | None = None,
+        chunk_size: int = CHUNK_SIZE,
     ) -> int:
         """
         Качает url потоком в открытый бинарный файл, не держа тело в памяти.

@@ -550,7 +550,7 @@ def test_source_wrappers_semantics() -> None:
 # --------------------------------------------------------------------------- #
 
 HTML_STATE = (
-    b'<script>window.__INITIAL_STATE__ = '
+    b"<script>window.__INITIAL_STATE__ = "
     b'{"playlist": {"kind": "abc123", "owner": {"login": "mylogin"}}};</script>'
 )
 

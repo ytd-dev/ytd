@@ -38,28 +38,28 @@ logger = logging.getLogger(__name__)
 
 # Кодчик Яндекса → (контейнер, кодек) для отображения и решения
 FILE_FORMAT_MAPPING = {
-    'flac': ('FLAC', 'FLAC'),
-    'flac-mp4': ('MP4', 'FLAC'),
-    'mp3': ('MP3', 'MP3'),
-    'aac': ('MP4', 'AAC'),
-    'he-aac': ('MP4', 'AAC'),
-    'aac-mp4': ('MP4', 'AAC'),
-    'he-aac-mp4': ('MP4', 'AAC'),
+    "flac": ("FLAC", "FLAC"),
+    "flac-mp4": ("MP4", "FLAC"),
+    "mp3": ("MP3", "MP3"),
+    "aac": ("MP4", "AAC"),
+    "he-aac": ("MP4", "AAC"),
+    "aac-mp4": ("MP4", "AAC"),
+    "he-aac-mp4": ("MP4", "AAC"),
 }
 
 # Нативное расширение файла, который отдаёт API для конкретного кодека
 NATIVE_EXTENSIONS = {
-    'flac': '.flac',
-    'flac-mp4': '.mp4',
-    'mp3': '.mp3',
-    'aac': '.m4a',
-    'he-aac': '.m4a',
-    'aac-mp4': '.m4a',
-    'he-aac-mp4': '.m4a',
+    "flac": ".flac",
+    "flac-mp4": ".mp4",
+    "mp3": ".mp3",
+    "aac": ".m4a",
+    "he-aac": ".m4a",
+    "aac-mp4": ".m4a",
+    "he-aac-mp4": ".m4a",
 }
 
 # Кодеки lossless-варианта Яндекса (FLAC в сыром и MP4 контейнере)
-LOSSLESS_CODECS = ('flac', 'flac-mp4')
+LOSSLESS_CODECS = ("flac", "flac-mp4")
 
 
 class DownloadQuality:
@@ -87,10 +87,10 @@ class DownloadQuality:
         нельзя. --compatibility-level 1 lossless не запрашивает никогда.
         """
         if self.is_aac:
-            return 'nq' if self.value == 1 else 'lq'
+            return "nq" if self.value == 1 else "lq"
         if compatibility_level >= 1:
-            return 'hq'
-        return 'lossless'
+            return "hq"
+        return "lossless"
 
     @property
     def is_mp3_bitrate(self) -> bool:
@@ -121,11 +121,10 @@ class DownloadQuality:
         return hash(self.value)
 
     def __repr__(self) -> str:
-        return f'DownloadQuality({self.value})'
+        return f"DownloadQuality({self.value})"
 
 
-def _get_target_bitrate(requested: int | None, available: int | None,
-                        default: int = 256) -> int:
+def _get_target_bitrate(requested: int | None, available: int | None, default: int = 256) -> int:
     """
     Подбирает целевой битрейт MP3 с учётом битрейта источника.
 
@@ -176,33 +175,36 @@ class ConversionPlan:
         source_container/source_codec/source_bitrate: что вернул API
         reason: человекочитаемое объяснение решения
     """
+
     should_convert: bool = False
-    output_extension: str = '.m4a'
-    target_codec: str = ''
+    output_extension: str = ".m4a"
+    target_codec: str = ""
     target_bitrate: int | None = None
     remux_only: bool = False
-    source_container: str = ''
-    source_codec: str = ''
+    source_container: str = ""
+    source_codec: str = ""
     source_bitrate: int | None = None
-    reason: str = ''
+    reason: str = ""
 
     @property
     def is_lossless_output(self) -> bool:
         """True, если итоговый файл — FLAC."""
-        return self.output_extension == '.flac'
+        return self.output_extension == ".flac"
 
     @property
     def is_flac_source(self) -> bool:
         """True, если API отдал lossless (FLAC в сыром или MP4 контейнере)."""
-        return self.source_codec == 'FLAC'
+        return self.source_codec == "FLAC"
 
     def source_description(self) -> str:
         """Строка 'lossless FLAC (источник)' для lossless и 'контейнер=MP4 кодек=AAC заявленный битрейт=256' для lossy."""
         if self.is_flac_source:
-            return 'lossless FLAC (источник)'
-        bitrate = self.source_bitrate if self.source_bitrate is not None else 'не указан'
-        return (f"контейнер={self.source_container or '?'} "
-                f"кодек={self.source_codec or '?'} заявленный битрейт={bitrate}")
+            return "lossless FLAC (источник)"
+        bitrate = self.source_bitrate if self.source_bitrate is not None else "не указан"
+        return (
+            f"контейнер={self.source_container or '?'} "
+            f"кодек={self.source_codec or '?'} заявленный битрейт={bitrate}"
+        )
 
     def save_action(self) -> str:
         """
@@ -212,9 +214,9 @@ class ConversionPlan:
         о нём сообщаем отдельно («Будет сконвертирован»); во всех остальных
         случаях — обычное сохранение с расширением по плану.
         """
-        if self.is_flac_source and self.output_extension == '.mp3':
-            return 'Будет сконвертирован'
-        return 'Будет сохранен с расширением'
+        if self.is_flac_source and self.output_extension == ".mp3":
+            return "Будет сконвертирован"
+        return "Будет сохранен с расширением"
 
     def output_label(self) -> str:
         """
@@ -223,25 +225,30 @@ class ConversionPlan:
         Кодек берётся из расширения, которое получится на диске, битрейт —
         целевой (если задан) иначе заявленный API.
         """
-        codec_by_extension = {'.mp3': 'MP3', '.m4a': 'AAC', '.mp4': 'AAC', '.flac': 'FLAC'}
-        codec = codec_by_extension.get(self.output_extension) or (self.source_codec.upper() or '?')
+        codec_by_extension = {".mp3": "MP3", ".m4a": "AAC", ".mp4": "AAC", ".flac": "FLAC"}
+        codec = codec_by_extension.get(self.output_extension) or (self.source_codec.upper() or "?")
         bitrate = self.target_bitrate if self.target_bitrate is not None else self.source_bitrate
-        return f'{codec} {bitrate}kbps' if bitrate else codec
+        return f"{codec} {bitrate}kbps" if bitrate else codec
 
     def ffmpeg_action(self) -> str:
         """Строка операции ffmpeg для лога и сообщения об ошибке (без экранирования)."""
         if self.remux_only:
-            return f'{self.source_codec} в {self.output_extension} без перекодирования'
-        if self.is_flac_source and self.output_extension == '.mp3':
-            return f'FLAC -> MP3 {self.target_bitrate}kbps CBR'
-        source = self.source_codec or '?'
-        codec = self.target_codec or self.output_extension.lstrip('.')
-        bitrate = f' {self.target_bitrate}kbps' if self.target_bitrate else ''
-        return f'{source} -> {codec.upper()}{bitrate}'
+            return f"{self.source_codec} в {self.output_extension} без перекодирования"
+        if self.is_flac_source and self.output_extension == ".mp3":
+            return f"FLAC -> MP3 {self.target_bitrate}kbps CBR"
+        source = self.source_codec or "?"
+        codec = self.target_codec or self.output_extension.lstrip(".")
+        bitrate = f" {self.target_bitrate}kbps" if self.target_bitrate else ""
+        return f"{source} -> {codec.upper()}{bitrate}"
 
 
-def decide_quality(quality: DownloadQuality, codec: str, bitrate: int | None,
-                   force_mp3: bool = False, compatibility_level: int = 0) -> ConversionPlan:
+def decide_quality(
+    quality: DownloadQuality,
+    codec: str,
+    bitrate: int | None,
+    force_mp3: bool = False,
+    compatibility_level: int = 0,
+) -> ConversionPlan:
     """
     Определяет, как сохранить файл с учётом запрошенного качества и ответа API.
 
@@ -267,36 +274,40 @@ def decide_quality(quality: DownloadQuality, codec: str, bitrate: int | None,
     Returns:
         ConversionPlan с решением и объяснением.
     """
-    codec = (codec or '').lower()
+    codec = (codec or "").lower()
 
     # Двойная защита --compatibility-level 1: запрос без flac-кодеков обычно и
     # так не отдаёт lossless, но если сервер всё же вернул FLAC — считаем его
     # lossy-потоком MP4/AAC, чтобы файл не стал FLAC'ом.
     if compatibility_level >= 1 and codec in LOSSLESS_CODECS:
-        logger.warning('--compatibility-level 1: API вернул FLAC, игнорируем lossless')
-        codec = 'aac'
+        logger.warning("--compatibility-level 1: API вернул FLAC, игнорируем lossless")
+        codec = "aac"
 
-    container, codec_label = FILE_FORMAT_MAPPING.get(codec, ('?', codec.upper() or '?'))
-    native_ext = NATIVE_EXTENSIONS.get(codec, '.dat')
+    container, codec_label = FILE_FORMAT_MAPPING.get(codec, ("?", codec.upper() or "?"))
+    native_ext = NATIVE_EXTENSIONS.get(codec, ".dat")
 
-    plan = ConversionPlan(source_container=container, source_codec=codec_label,
-                          source_bitrate=bitrate, output_extension=native_ext)
+    plan = ConversionPlan(
+        source_container=container,
+        source_codec=codec_label,
+        source_bitrate=bitrate,
+        output_extension=native_ext,
+    )
 
     if quality.is_aac:
         target = quality.aac_bitrate  # 64 или 192
-        if codec_label in ('AAC', '?'):
+        if codec_label in ("AAC", "?"):
             # Обычный случай: API отдал AAC в контейнере MP4
             # ('?' — неизвестный кодек, считаем его AAC, как раньше).
-            plan.output_extension = '.m4a'
-            plan.target_codec = 'aac'
+            plan.output_extension = ".m4a"
+            plan.target_codec = "aac"
             if force_mp3:
-                plan.output_extension = '.mp3'
-                plan.target_codec = 'mp3'
+                plan.output_extension = ".mp3"
+                plan.target_codec = "mp3"
                 plan.should_convert = True
                 plan.target_bitrate = target
-                plan.reason = f'--force-mp3: конвертируем в MP3 {target}kbps'
+                plan.reason = f"--force-mp3: конвертируем в MP3 {target}kbps"
             else:
-                plan.reason = 'AAC в контейнере MP4 (.m4a) как есть'
+                plan.reason = "AAC в контейнере MP4 (.m4a) как есть"
             return plan
 
         # AAC у трека нет — API отдал другой кодек (обычно MP3: у части треков,
@@ -304,74 +315,72 @@ def decide_quality(quality: DownloadQuality, codec: str, bitrate: int | None,
         # что реально пришло, с честным расширением, иначе в .m4a лягут MP3-байты
         # и теги не запишутся («not a MP4 file»).
         if force_mp3:
-            plan.output_extension = '.mp3'
-            plan.target_codec = 'mp3'
-            if codec == 'mp3' and bitrate == target:
-                plan.reason = f'Уже MP3 {target}kbps, перекодирование не требуется'
+            plan.output_extension = ".mp3"
+            plan.target_codec = "mp3"
+            if codec == "mp3" and bitrate == target:
+                plan.reason = f"Уже MP3 {target}kbps, перекодирование не требуется"
             else:
                 plan.should_convert = True
                 plan.target_bitrate = target
-                plan.reason = f'--force-mp3: {codec_label} → MP3 {target}kbps'
+                plan.reason = f"--force-mp3: {codec_label} → MP3 {target}kbps"
             return plan
 
         plan.output_extension = native_ext
         plan.target_codec = codec_label.lower()
-        bitrate_text = f' {bitrate}kbps' if bitrate else ''
-        plan.reason = (f'AAC недоступен, API отдал {codec_label}{bitrate_text} — '
-                       f'сохраняем как есть')
+        bitrate_text = f" {bitrate}kbps" if bitrate else ""
+        plan.reason = f"AAC недоступен, API отдал {codec_label}{bitrate_text} — сохраняем как есть"
         return plan
 
     if quality.is_mp3_bitrate:
         # 192/256/320: расширение строго .mp3 при любом ответе API
-        plan.output_extension = '.mp3'
-        plan.target_codec = 'mp3'
+        plan.output_extension = ".mp3"
+        plan.target_codec = "mp3"
 
-        if codec_label == 'FLAC':
+        if codec_label == "FLAC":
             # v0.0.2: у трека есть lossless — качаем FLAC и перегоняем в
             # запрошенный битрейт CBR. Битрейт lossless-потока API не сообщает,
             # поэтому он не «потолком», а целью является запрошенное значение.
             target = quality.value if quality.value in MP3_BITRATES else 320
             plan.target_bitrate = target
             plan.should_convert = True
-            plan.reason = f'FLAC -> MP3 {target}kbps CBR'
+            plan.reason = f"FLAC -> MP3 {target}kbps CBR"
             return plan
 
         # Lossy-источник (AAC/MP3): целевой битрейт не выше источника
         target = _get_target_bitrate(quality.value, bitrate)
         plan.target_bitrate = target
-        if codec == 'mp3' and bitrate == target:
+        if codec == "mp3" and bitrate == target:
             # Нужный MP3 уже в источнике — сохраняем напрямую, без ffmpeg
             plan.remux_only = False
             plan.should_convert = False
-            plan.reason = f'MP3 {target}kbps из источника — сохраняем как есть'
-        elif codec == 'mp3':
+            plan.reason = f"MP3 {target}kbps из источника — сохраняем как есть"
+        elif codec == "mp3":
             # битрейт источника другой — транскодируем точно в target
             plan.should_convert = True
-            plan.reason = (f'MP3 {bitrate}kbps -> MP3 {target}kbps '
-                           f'(битрейт понижен до доступного)')
+            plan.reason = f"MP3 {bitrate}kbps -> MP3 {target}kbps (битрейт понижен до доступного)"
         else:
             plan.should_convert = True
-            plan.reason = f'{codec_label} -> MP3 {target}kbps'
+            plan.reason = f"{codec_label} -> MP3 {target}kbps"
         return plan
 
     # quality == 2: максимально доступное
-    if codec_label == 'FLAC':
-        plan.output_extension = '.flac'
-        plan.target_codec = 'flac'
-        if native_ext == '.flac':
-            plan.reason = 'FLAC из источника — сохраняем как есть'
+    if codec_label == "FLAC":
+        plan.output_extension = ".flac"
+        plan.target_codec = "flac"
+        if native_ext == ".flac":
+            plan.reason = "FLAC из источника — сохраняем как есть"
         else:
             plan.should_convert = True
             plan.remux_only = True
-            plan.reason = 'FLAC в контейнере MP4 → ремукс в .flac'
+            plan.reason = "FLAC в контейнере MP4 → ремукс в .flac"
         return plan
 
-    if codec_label == 'MP3':
+    if codec_label == "MP3":
         target = _get_target_bitrate(None, bitrate)
-        plan.output_extension = '.mp3'
-        plan.target_codec = 'mp3'
+        plan.output_extension = ".mp3"
+        plan.target_codec = "mp3"
         plan.target_bitrate = target
-        plan.reason = f'MP3 из источника с битрейтом API ({target}kbps)'
+        plan.reason = f"MP3 из источника с битрейтом API ({target}kbps)"
         # Поток MP3 можно сохранить без перекодирования
         plan.should_convert = False
         return plan
@@ -379,22 +388,22 @@ def decide_quality(quality: DownloadQuality, codec: str, bitrate: int | None,
     # AAC/HE-AAC на quality 2 → обязательный MP3 с битрейтом API (обычно 256),
     # а не сырой .m4a (матрица v0.0.2)
     target = _get_target_bitrate(None, bitrate)
-    plan.output_extension = '.mp3'
-    plan.target_codec = 'mp3'
+    plan.output_extension = ".mp3"
+    plan.target_codec = "mp3"
     plan.target_bitrate = target
     plan.should_convert = True
-    plan.reason = f'AAC -> MP3 {target}kbps (битрейт по данным API)'
+    plan.reason = f"AAC -> MP3 {target}kbps (битрейт по данным API)"
     return plan
 
 
 def describe_available(codec: str, bitrate: int | None) -> str:
     """Возвращает описание ответа API: 'FLAC 320kbps', 'AAC 256kbps', 'FLAC' и т.п."""
-    codec = (codec or '').lower()
-    _, codec_label = FILE_FORMAT_MAPPING.get(codec, ('?', codec.upper() or '?'))
-    if codec_label == 'FLAC':
-        return 'FLAC'
+    codec = (codec or "").lower()
+    _, codec_label = FILE_FORMAT_MAPPING.get(codec, ("?", codec.upper() or "?"))
+    if codec_label == "FLAC":
+        return "FLAC"
     if bitrate:
-        return f'{codec_label} {bitrate}kbps'
+        return f"{codec_label} {bitrate}kbps"
     return codec_label
 
 
@@ -417,25 +426,26 @@ def mode_description(quality, force_mp3: bool = False, compatibility_level: int 
         Строка вида '-q 320 → MP3 320kbps CBR (FLAC проверяется; …)'.
     """
     q = quality if isinstance(quality, DownloadQuality) else DownloadQuality(quality)
-    compat = '--compatibility-level 1: FLAC не запрашивается'
+    compat = "--compatibility-level 1: FLAC не запрашивается"
 
     if q.is_aac:
         if force_mp3:
-            return f'-q {q.value} → MP3 {q.aac_bitrate}kbps CBR (--force-mp3)'
-        return f'-q {q.value} → AAC {q.aac_bitrate}kbps, .m4a без конвертации'
+            return f"-q {q.value} → MP3 {q.aac_bitrate}kbps CBR (--force-mp3)"
+        return f"-q {q.value} → AAC {q.aac_bitrate}kbps, .m4a без конвертации"
 
     if q.is_mp3_bitrate:
         if compatibility_level >= 1:
-            return (f'-q {q.value} → MP3 {q.value}kbps CBR, но не выше источника '
-                    f'({compat})')
-        return (f'-q {q.value} → MP3 {q.value}kbps CBR (FLAC проверяется; '
-                f'без FLAC — не выше источника)')
+            return f"-q {q.value} → MP3 {q.value}kbps CBR, но не выше источника ({compat})"
+        return (
+            f"-q {q.value} → MP3 {q.value}kbps CBR (FLAC проверяется; без FLAC — не выше источника)"
+        )
 
     if compatibility_level >= 1:
-        return (f'-q {q.value} → максимум из MP3/AAC источника в .mp3 '
-                f'(битрейт не выше источника; {compat})')
-    return (f'-q {q.value} → FLAC → .flac (ремукс); без FLAC → .mp3 '
-            f'с битрейтом источника')
+        return (
+            f"-q {q.value} → максимум из MP3/AAC источника в .mp3 "
+            f"(битрейт не выше источника; {compat})"
+        )
+    return f"-q {q.value} → FLAC → .flac (ремукс); без FLAC → .mp3 с битрейтом источника"
 
 
 def request_codecs(quality: DownloadQuality, compatibility_level: int = 0) -> list[str]:
@@ -447,17 +457,21 @@ def request_codecs(quality: DownloadQuality, compatibility_level: int = 0) -> li
     --compatibility-level 1 flac-кодеки не запрашивает никогда.
     """
     if quality.is_aac:
-        return ['aac', 'he-aac', 'aac-mp4', 'he-aac-mp4']
-    codecs = ['flac', 'flac-mp4', 'mp3', 'aac-mp4', 'he-aac-mp4', 'aac', 'he-aac']
+        return ["aac", "he-aac", "aac-mp4", "he-aac-mp4"]
+    codecs = ["flac", "flac-mp4", "mp3", "aac-mp4", "he-aac-mp4", "aac", "he-aac"]
     if compatibility_level >= 1:
         # максимально совместимый контейнер: FLAC не запрашиваем
         codecs = [c for c in codecs if c not in LOSSLESS_CODECS]
     return codecs
 
 
-def select_download_info(client: Any, track: Any, quality: DownloadQuality,
-                         compatibility_level: int = 0,
-                         force_mp3: bool = False) -> tuple[Any, ConversionPlan] | None:
+def select_download_info(
+    client: Any,
+    track: Any,
+    quality: DownloadQuality,
+    compatibility_level: int = 0,
+    force_mp3: bool = False,
+) -> tuple[Any, ConversionPlan] | None:
     """
     Селектор потоков (v0.0.2): подписанный /get-file-info + решение о сохранении.
 
@@ -489,10 +503,9 @@ def select_download_info(client: Any, track: Any, quality: DownloadQuality,
             track.id,
             quality=quality.api_quality(compatibility_level),
             codecs=request_codecs(quality, compatibility_level),
-            transport='raw',
+            transport="raw",
         )
-    except (yandex_music.exceptions.NotFoundError,
-            yandex_music.exceptions.BadRequestError) as e:
+    except (yandex_music.exceptions.NotFoundError, yandex_music.exceptions.BadRequestError) as e:
         # 404/400 — ответ API: у трека нет файла (или он не для этого аккаунта).
         # Это настоящая «недоступность», а не сетевой сбой.
         logger.debug(f"tracks_file_info({track.id}): API ответил {e} — файла нет")
@@ -511,7 +524,11 @@ def select_download_info(client: Any, track: Any, quality: DownloadQuality,
     download_info = file_info.download_info
     # Яндекс отдаёт bitrate уже в кбит/с (64/192/256/320; 0 — lossless).
     bitrate_kbps = int(download_info.bitrate) if download_info.bitrate else None
-    plan = decide_quality(quality, download_info.codec, bitrate_kbps,
-                          force_mp3=force_mp3,
-                          compatibility_level=compatibility_level)
+    plan = decide_quality(
+        quality,
+        download_info.codec,
+        bitrate_kbps,
+        force_mp3=force_mp3,
+        compatibility_level=compatibility_level,
+    )
     return download_info, plan

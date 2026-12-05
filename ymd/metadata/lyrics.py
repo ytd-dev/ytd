@@ -21,7 +21,7 @@ class LyricsDownloader:
     def download_lyrics(
         self,
         track: Track,
-        format_type: str = 'text',
+        format_type: str = "text",
     ) -> str | None:
         """
         Скачивает текст песни.

@@ -25,9 +25,7 @@ from ymd.core.converter import AudioConverter
 from ymd.core.downloader import probe_bitrate
 from ymd.core.quality import ConversionPlan
 
-pytestmark = pytest.mark.skipif(
-    shutil.which("ffmpeg") is None, reason="нужен установленный ffmpeg"
-)
+pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="нужен установленный ffmpeg")
 
 
 def run_ffmpeg(*args: str) -> None:
