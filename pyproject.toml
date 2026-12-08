@@ -9,7 +9,7 @@ description = "YaMus Downloader"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "yandex-music>=3.2.0",
+    "yandex-music>=3.2.3",
     "mutagen>=1.47.0",
     "requests>=2.28.0",
 ]
@@ -17,6 +17,8 @@ dependencies = [
 [project.optional-dependencies]
 # Опционально: если захотят гонять через socks5-прокси
 proxy = ["pysocks>=1.7.1"]
+# Опционально: расшифровка потоков encraw (нужна только при transport=encraw)
+crypto = ["cryptography>=41.0"]
 
 [project.scripts]
 # Это свяжет команду в терминале с точкой входа в коде

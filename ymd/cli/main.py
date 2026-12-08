@@ -19,6 +19,9 @@ from ymd.api.resolver import (
 from ymd.cli.parser import parse_args
 from ymd.config import AppConfig
 from ymd.core.downloader import (
+    STATUS_PLAN,
+    STATUS_SKIPPED,
+    STATUS_UNAVAILABLE,
     TrackDownloader,
     recheck_bitrates,
     save_tracks_list,
@@ -228,7 +231,9 @@ def _tracks_of_albums(albums: Sequence, downloader, artist_id=None) -> list:
 
 def _run_recheck(config: AppConfig) -> int:
     """--recheck: scan --dir for audio files (mp3/m4a/mp4/flac) and report real bitrates."""
-    groups = recheck_bitrates(config.output_dir)
+    # По умолчанию lossy-битрейты приводятся к стандартной сетке (AAC 64/65/66
+    # схлопываются в ~64); --raw-bitrates возвращает точные значения mutagen.
+    groups = recheck_bitrates(config.output_dir, raw=config.raw_bitrates)
     if not groups:
         print("Аудиофайлы не найдены")
         return EXIT_SUCCESS
@@ -247,9 +252,9 @@ def _warn_if_ffmpeg_needed(config: AppConfig, downloader, has_source: bool) -> N
     потрачен трафик. Прогон при этом НЕ прерывается (контракт AGENTS.md и
     README §2.1): файлы останутся в нативном контейнере API.
     """
-    if config.list_only or (config.recheck and not has_source):
-        # --list-only ничего не пишет в аудио, самостоятельный --recheck
-        # работает через mutagen и ffmpeg не трогает
+    if config.list_only or config.dry_run or (config.recheck and not has_source):
+        # --list-only и --dry-run ничего не пишут в аудио, самостоятельный
+        # --recheck работает через mutagen и ffmpeg не трогает
         return
     if config.quality not in (2, 192, 256, 320) and not config.force_mp3:
         # -q 0/1 без --force-mp3 сохраняют AAC как есть — конвертация не нужна
@@ -271,6 +276,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             "--force-mp3 работает только с -q 0 или -q 1 "
             "(конвертация AAC в MP3); для -q 2/192/256/320 MP3 скачивается напрямую"
         )
+
+    # --raw-bitrates — модификатор --recheck; без него флаг не на что влиять.
+    if config.raw_bitrates and not config.recheck:
+        parser.error("--raw-bitrates работает только вместе с --recheck")
 
     has_source = _source_provided(config)
     if not has_source and not config.recheck:
@@ -314,6 +323,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             return EXIT_SUCCESS
 
         print(f"Найдено треков: {len(tracks)}")
+
+        # --dry-run: план по каждому треку (скачивание / пропуск / недоступен)
+        # без tracks_file_info, скачивания, создания папок и записи отчётов.
+        if config.dry_run:
+            results = downloader.plan_download(tracks)
+            to_download = sum(1 for r in results if r.status == STATUS_PLAN)
+            skipped = sum(1 for r in results if r.status == STATUS_SKIPPED)
+            unavailable = sum(1 for r in results if r.status == STATUS_UNAVAILABLE)
+            print("\n📋 ПЛАН (--dry-run; ничего не скачано и не записано):")
+            print(f"  ⬇️ К скачиванию: {to_download}")
+            print(f"  ⏭️ Пропущено (уже есть): {skipped}")
+            print(f"  🚫 Недоступно: {unavailable}")
+            return EXIT_SUCCESS
 
         if config.list_only:
             path = save_tracks_list(tracks, config.output_dir)

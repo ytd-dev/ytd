@@ -4,6 +4,8 @@
 
 import hashlib
 import logging
+import re
+import struct
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +27,63 @@ MAX_MEMORY_COVERS = 12
 # запрошенного размера нет (например 500x500), API отвечает 404, а не отдаёт
 # промежуточную картинку, поэтому после запрошенного размера перебираем эти.
 COVER_FALLBACK_SIZES = ("1000x1000", "600x600", "300x300", "200x200", "100x100")
+
+# Запрашиваемый числовой размер 'NxN' (для сравнения с фактическим размером
+# картинки; 'orig' и нестандартные формы под правило не попадают).
+_REQUESTED_SIZE_RE = re.compile(r"^(\d+)x(\d+)$")
+
+# Маркеры JPEG, которые не несут размеров кадра (DHT, DAC, JPG) — среди SOF-диапазона.
+_JPEG_SKIP_MARKERS = (0xC4, 0xC8, 0xCC)
+
+
+def _parse_image_dimensions(data: bytes) -> tuple[int, int] | None:
+    """
+    Размеры картинки (ширина, высота) по «сырым» байтам — чистый stdlib.
+
+    PNG: после сигнатуры идёт чанк IHDR; ширина и высота лежат в байтах 16..24
+    как big-endian uint32.
+    JPEG: проход по маркерам 0xFF до первого SOF*-сегмента кадра; сегменты DHT
+    (0xC4), DAC (0xCC) и JPG (0xC8) пропускаются — размеров кадра в них нет.
+    Высота и ширина читаются из полезной нагрузки SOF (точность 1 байт,
+    затем высота и ширина — по 2 байта).
+
+    Returns:
+        (width, height) либо None, если формат не распознан или данные обрезаны.
+    """
+    # PNG: \x89PNG + длина/IHDR + ширина(4) + высота(4)
+    if len(data) >= 24 and data.startswith(b"\x89PNG\r\n\x1a\n") and data[12:16] == b"IHDR":
+        width, height = struct.unpack(">II", data[16:24])
+        return int(width), int(height)
+
+    # JPEG: SOF-маркеры 0xC0..0xCF, кроме DHT/DAC/JPG
+    if len(data) >= 4 and data[0] == 0xFF and data[1] == 0xD8:
+        pos = 2
+        end = len(data)
+        while pos < end - 1:
+            if data[pos] != 0xFF:
+                pos += 1
+                continue
+            marker = data[pos + 1]
+            pos += 2
+            if marker == 0xFF:  # выравнивающие байты 0xFF перед маркером
+                continue
+            if marker == 0x01 or 0xD0 <= marker <= 0xD7:
+                continue  # маркеры без полезной нагрузки (RSTn, TEM, SOI...)
+            if pos + 2 > end:
+                break
+            segment_len = struct.unpack(">H", data[pos : pos + 2])[0]
+            if 0xC0 <= marker <= 0xCF and marker not in _JPEG_SKIP_MARKERS:
+                # SOF*: payload = длина(2) + точность(1) + высота(2) + ширина(2)
+                if pos + 7 > end or segment_len < 7:
+                    return None
+                height, width = struct.unpack(">HH", data[pos + 3 : pos + 7])
+                return int(width), int(height)
+            if segment_len < 2:
+                return None
+            pos += segment_len
+        return None
+
+    return None
 
 
 @dataclass
@@ -80,6 +139,34 @@ class CoverDownloader:
         self.cache_dir = cache_dir or Path.home() / ".ymd" / "covers"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._cache: OrderedDict[str, CoverData] = OrderedDict()
+        # cover_uri, для которых уже напечатано предупреждение о родном размере:
+        # у треков альбома обложка одна, и из кэша предупреждение не дублируется.
+        self._warned_native_sizes: set[str] = set()
+
+    def _warn_native_size(self, cover_uri: str, size: str | None, cover: CoverData) -> None:
+        """
+        Предупреждение, если картинка меньше запрошенного N (один раз на cover_uri).
+
+        Яндекс не апскелит: если у источника родной размер меньше запрошенного
+        (например 300x300 при запросе 1000x1000), пользователь получает файл
+        меньшего размера. Предупреждение печатается ровно один раз на обложку —
+        в том числе при чтении из файлового/in-memory кэша на каждом треке альбома.
+        """
+        match = _REQUESTED_SIZE_RE.match((size or "").lower())
+        if match is None or match.group(1) != match.group(2):
+            return  # 'orig' или нестандартный размер — не сравниваем
+        requested = int(match.group(1))
+        if cover_uri in self._warned_native_sizes:
+            return
+        dims = _parse_image_dimensions(cover.data)
+        if dims is None:
+            return
+        width, height = dims
+        if max(width, height) < requested:
+            self._warned_native_sizes.add(cover_uri)
+            print(
+                f"⚠️ Обложка: у источника максимум {width}x{height} (запрошено {requested}x{requested})"
+            )
 
     def _remember(self, cache_key: str, cover_data: CoverData) -> None:
         """Кладёт обложку в LRU-кэш, вытесняя самую давнюю при переполнении."""
@@ -120,7 +207,9 @@ class CoverDownloader:
             if use_cache and cache_key in self._cache:
                 logger.debug(f"Обложка найдена в кэше: {track.id}")
                 self._cache.move_to_end(cache_key)
-                return self._cache[cache_key]
+                cached = self._cache[cache_key]
+                self._warn_native_size(cover_uri, size, cached)
+                return cached
 
             # Проверяем файловый кэш
             cache_file = self.cache_dir / f"{cache_key}.cache"
@@ -131,6 +220,7 @@ class CoverDownloader:
                     cover_data = CoverData.from_bytes(data, self._detect_mime_type(data))
                     self._remember(cache_key, cover_data)
                     logger.debug(f"Обложка загружена из файлового кэша: {cache_file}")
+                    self._warn_native_size(cover_uri, size, cover_data)
                     return cover_data
 
             logger.debug(f"Скачиваем обложку для трека {track.id}, размер {size}")
@@ -148,6 +238,7 @@ class CoverDownloader:
                     except OSError as e:
                         logger.debug(f"Не удалось сохранить кэш обложки: {e}")
                 logger.debug(f"Обложка скачана: {len(cover_data.data)} байт ({candidate})")
+                self._warn_native_size(cover_uri, size, cover_data)
                 return cover_data
 
             logger.warning(f"Не удалось скачать обложку для трека {track.id}")

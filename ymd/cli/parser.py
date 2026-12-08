@@ -265,6 +265,16 @@ def create_parser() -> argparse.ArgumentParser:
             "without a source"
         ),
     )
+    group.add_argument(
+        "--raw-bitrates",
+        dest="raw_bitrates",
+        action="store_true",
+        help=(
+            "with --recheck, group by the exact bitrates reported by mutagen without "
+            "rounding (by default lossy bitrates snap to the standard grid: "
+            "64/65/66 -> ~64, 192/195 -> ~192)"
+        ),
+    )
 
     group = parser.add_argument_group("download options")
     group.add_argument(
@@ -352,6 +362,16 @@ def create_parser() -> argparse.ArgumentParser:
         dest="list_only",
         action="store_true",
         help="save the names of all found tracks to a file without downloading anything",
+    )
+    group.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        help=(
+            "preview mode: resolve the source, apply filters, number the tracks and "
+            "print the planned path of each track (download / skip / unavailable) "
+            "without tracks_file_info requests, audio downloads and any file writes"
+        ),
     )
     group.add_argument(
         "--save-unavailable",
@@ -555,6 +575,8 @@ def parse_args(
         save_unavailable=args.save_unavailable,
         list_only=args.list_only,
         recheck=args.recheck,
+        raw_bitrates=args.raw_bitrates,
+        dry_run=args.dry_run,
         embed_cover=args.embed_cover,
         cover_resolution=args.cover_resolution,
         lyrics_format=args.lyrics_format,

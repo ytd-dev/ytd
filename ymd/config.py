@@ -112,6 +112,8 @@ class AppConfig:
     save_unavailable: bool = False  # сохранять список недоступных треков в файл
     list_only: bool = False  # только сохранить список треков, ничего не скачивать
     recheck: bool = False  # проверить реальные битрейты скачанных MP3 (mutagen)
+    raw_bitrates: bool = False  # --recheck без округления к стандартной сетке битрейтов
+    dry_run: bool = False  # предпросмотр плана путей без скачивания и записи файлов
 
     # --- Метаданные ---
     embed_cover: bool = True  # встраивать обложку в файл (--no-embed-cover выключает)
