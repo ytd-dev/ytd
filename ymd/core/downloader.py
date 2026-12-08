@@ -3,7 +3,9 @@
 конвертация по плану, теги/обложки/тексты, статистика и отчёты.
 """
 
+import contextlib
 import logging
+import sys
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -52,6 +54,76 @@ SELECTION_PLACEHOLDERS = ("{bitrate}", "{extension}", "{extension_no_dot}")
 
 STATUS_DOWNLOADED = "downloaded"
 STATUS_SKIPPED = "skipped"
+
+
+class _ProgressReporter:
+    """
+    Компактный однострочный прогресс загрузки через '\\r' (--no-progress выключает).
+
+    Обновление не чаще раза в 0.1 с (промежуточные порции пропускаются, но
+    финальное обновление с downloaded == total проходит всегда), перед каждой
+    перерисовкой строка чисто стирается пробелами. После завершения или ошибки
+    вызывающий код обязан вызвать clear() — чтобы FFmpeg-вывод и последующие
+    логи не прилипали к хвосту прогресса.
+    """
+
+    PROGRESS_INTERVAL = 0.1
+
+    def __init__(self, stream: Any | None = None) -> None:
+        # stream —=sys.stdout (заменяется в тестах через monkeypatch sys.stdout)
+        self._stream = stream if stream is not None else sys.stdout
+        self._start = time.monotonic()
+        self._last_render = 0.0
+        self._last_len = 0
+
+    def update(self, downloaded: int, total: int | None) -> None:
+        """Перерисовать строку прогресса (с троттлингом промежуточных кадров)."""
+        now = time.monotonic()
+        finished = total is not None and total > 0 and downloaded >= total
+        if not finished and now - self._last_render < self.PROGRESS_INTERVAL:
+            return
+        self._last_render = now
+        elapsed = max(now - self._start, 1e-6)
+        speed_mbs = downloaded / elapsed / 1e6
+        megabytes = downloaded / 1e6
+        if total and total > 0:
+            percent = downloaded * 100 // total
+            text = f"  {megabytes:.1f} / {total / 1e6:.1f} MB ({percent}%) • {speed_mbs:.1f} MB/s"
+        else:
+            text = f"  {megabytes:.1f} MB • {speed_mbs:.1f} MB/s"
+        self._clear()
+        self._stream.write(text)
+        with contextlib.suppress(ValueError, OSError):
+            self._stream.flush()
+        self._last_len = len(text)
+
+    def clear(self) -> None:
+        """Чисто стереть строку прогресса (вызывается в finally загрузки)."""
+        self._clear()
+        self._last_len = 0
+
+    def _clear(self) -> None:
+        if self._last_len:
+            self._stream.write("\r" + " " * self._last_len + "\r")
+            with contextlib.suppress(ValueError, OSError):
+                self._stream.flush()
+
+
+def _make_progress_reporter(config: AppConfig) -> _ProgressReporter | None:
+    """
+    Прогресс-репортёр, если он уместен: не --no-progress и stdout — терминал.
+
+    При перенаправлении вывода (isatty() == False) прогресс не рисуем: '\\r'
+    и перерисовки только замусорили бы лог/файл.
+    """
+    if config.no_progress:
+        return None
+    isatty = getattr(sys.stdout, "isatty", None)
+    if isatty is None or not isatty():
+        return None
+    return _ProgressReporter()
+
+
 STATUS_UNAVAILABLE = "unavailable"
 STATUS_ERROR = "error"
 # --dry-run: трек запланирован к скачиванию (файл при этом НЕ создаётся).
@@ -345,12 +417,25 @@ class TrackDownloader:
         encrypted = info.transport == "encraw" and bool(info.key)
 
         if stream_to is not None and not encrypted:
+            progress = _make_progress_reporter(self.config)
             try:
                 with part_path.open("wb") as handle:
-                    return int(stream_to(info.url, handle, timeout=self.config.timeout))
+                    return int(
+                        stream_to(
+                            info.url,
+                            handle,
+                            timeout=self.config.timeout,
+                            on_progress=progress.update if progress is not None else None,
+                        )
+                    )
             except BaseException:
                 self._discard_partial([part_path])
                 raise
+            finally:
+                # строка прогресса стирается и при успехе, и при ошибке/Ctrl+C,
+                # чтобы следующий вывод (FFmpeg, теги, логи) не прилипал к ней
+                if progress is not None:
+                    progress.clear()
 
         if encrypted:
             try:

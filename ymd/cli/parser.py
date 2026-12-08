@@ -209,6 +209,9 @@ _CONFIG_FILE_KEYS: dict[str, tuple[str, Any]] = {
         "str",
     ),  # dest у --proxy — 'proxy' (AppConfig.proxy_url берётся из args.proxy)
     "no-check-certificate": ("no_check_certificate", "flag"),
+    "no-progress": ("no_progress", "flag"),
+    # --limit/--reverse НАМЕРЕННО не поддерживаются в config.ini: глобальный
+    # лимит, забытый в конфиге, тихо обрезал бы каждый будущий источник.
     "download-archive": ("download_archive", "str"),
     "write-m3u": ("write_m3u", "flag"),
     "raw-bitrates": ("raw_bitrates", "flag"),
@@ -301,6 +304,16 @@ def create_parser() -> argparse.ArgumentParser:
         help=(
             "file with one link per line (UTF-8, '#' at line start = comment); "
             "all links are processed sequentially with a single client"
+        ),
+    )
+    group.add_argument(
+        "--clear-cache",
+        dest="clear_cache",
+        action="store_true",
+        help=(
+            "delete the contents of ~/.ymd/covers (cover cache only; .env and "
+            "config.ini are never touched) and exit, or clean it before "
+            "downloading when combined with a source"
         ),
     )
     group.add_argument(
@@ -427,6 +440,26 @@ def create_parser() -> argparse.ArgumentParser:
             "after downloading a source, write its playlist as UTF-8 .m3u8 "
             "(#EXTM3U / #EXTINF) next to the tracks: into the subdirectory when "
             "all files land in one folder, otherwise into --dir"
+        ),
+    )
+    group.add_argument(
+        "--limit",
+        dest="limit",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "process at most the first N tracks of each source (applied after "
+            "filters; combine with --reverse to take the last N added tracks)"
+        ),
+    )
+    group.add_argument(
+        "--reverse",
+        dest="reverse",
+        action="store_true",
+        help=(
+            "reverse the source track order before --limit (convenient for "
+            "grabbing the newest tracks of a playlist or 'My Music')"
         ),
     )
     group.add_argument(
@@ -558,6 +591,15 @@ def create_parser() -> argparse.ArgumentParser:
         dest="no_check_certificate",
         action="store_true",
         help="disable TLS certificate verification",
+    )
+    group.add_argument(
+        "--no-progress",
+        dest="no_progress",
+        action="store_true",
+        help=(
+            "disable the single-line download progress bar (it is already off "
+            "when stdout is redirected; this also silences it on a terminal)"
+        ),
     )
 
     group = parser.add_argument_group("config file options")
@@ -774,6 +816,10 @@ def parse_args(
         dry_run=args.dry_run,
         download_archive=args.download_archive,
         write_m3u=args.write_m3u,
+        clear_cache=args.clear_cache,
+        limit=args.limit,
+        reverse=args.reverse,
+        no_progress=args.no_progress,
         embed_cover=args.embed_cover,
         cover_resolution=args.cover_resolution,
         lyrics_format=args.lyrics_format,

@@ -47,6 +47,7 @@ from ymd.filesystem.paths import (
     SourceType,
     select_default_pattern,
 )
+from ymd.metadata.covers import clear_cover_cache
 
 logger = logging.getLogger("ymd")
 
@@ -275,6 +276,7 @@ def _handle_resolved_source(
     downloader.playlist_title = resolved.playlist_title or ""
 
     tracks = collect_tracks(resolved.source, downloader)
+    tracks = _apply_track_slice(config, tracks)
 
     if not tracks:
         print("Не найдено треков.")
@@ -330,6 +332,24 @@ def _handle_resolved_source(
 
     rc = EXIT_SUCCESS if stats.errors == 0 else EXIT_ERROR
     return rc, stats
+
+
+def _apply_track_slice(config: AppConfig, tracks: list) -> list:
+    """
+    --reverse + --limit: срез списка треков ОДНОГО источника.
+
+    Порядок: сначала --reverse (разворачиваем источник, чтобы «последние N
+    добавленных» оказались первыми), затем --limit N (первые N после
+    разворота). Если список обрезан — печатаем, сколько показано из скольких.
+    В пакетном режиме (--batch-file) применяется к каждой ссылке отдельно
+    (функция вызывается из _handle_resolved_source).
+    """
+    if config.reverse:
+        tracks = list(reversed(tracks))
+    if config.limit is not None and len(tracks) > config.limit:
+        print(f"Ограничение --limit: показано {config.limit} из {len(tracks)}")
+        tracks = tracks[: config.limit]
+    return tracks
 
 
 def _read_batch_links(path: str, parser: argparse.ArgumentParser) -> list[str]:
@@ -432,6 +452,27 @@ def _warn_if_ffmpeg_needed(config: AppConfig, downloader, has_source: bool) -> N
     downloader.converter.warn_ffmpeg_missing()
 
 
+def _run_clear_cache() -> None:
+    """--clear-cache: чистит только ~/.ymd/covers и печатает итог (файлы и МБ)."""
+    files, total_bytes = clear_cover_cache()
+    if files == 0:
+        print("Кэш обложек уже пуст")
+    else:
+        print(
+            f"🧹 Кэш обложек очищен: {files} "
+            f"{_plural_files(files)} ({total_bytes / (1024 * 1024):.1f} МБ)"
+        )
+
+
+def _plural_files(count: int) -> str:
+    """Русское склонение: 1 файл, 2 файла, 5 файлов."""
+    last_two = abs(count) % 100
+    if 11 <= last_two <= 14:
+        return "файлов"
+    last = last_two % 10
+    return "файл" if last == 1 else "файла" if 2 <= last <= 4 else "файлов"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the downloader application. Returns the process exit code."""
     _configure_stdio()
@@ -452,11 +493,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--raw-bitrates работает только вместе с --recheck")
 
     has_source = _source_provided(config)
-    if not has_source and not config.recheck:
+    if not has_source and not config.recheck and not config.clear_cache:
         parser.error(
             "нужно указать источник: --url, --track-id, --album-id, --artist-id, "
-            "--playlist-id или --batch-file (либо использовать --recheck без источника)"
+            "--playlist-id или --batch-file (либо --recheck / --clear-cache без источника)"
         )
+
+    # --clear-cache: чистка кэша обложек — до создания клиента и сети; может
+    # работать автономно (rc=0) или вместе с источником (очистка в начале).
+    if config.clear_cache:
+        _run_clear_cache()
+        if not has_source and not config.recheck:
+            return EXIT_SUCCESS
 
     # --batch-file: ссылки читаются до создания клиента — битый путь к файлу
     # должен падать с понятной ошибкой, не трогая сеть.

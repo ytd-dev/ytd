@@ -7,6 +7,7 @@ import logging
 import re
 import struct
 from collections import OrderedDict
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +23,13 @@ DEFAULT_COVER_SIZE = "600x600"
 # поэтому 12 штук укладываются в пару мегабайт. Без потолка кэш хранит обложки
 # всей дискографии: на прогоне в 5000 треков это сотни мегабайт в памяти.
 MAX_MEMORY_COVERS = 12
+
+# Лимиты файлового кэша ~/.ymd/covers: после записи новой обложки старые файлы
+# вытесняются по mtime, пока кэш не уложится в оба лимита одновременно.
+# 500 файлов / 100 МБ — с запасом на несколько дискографий; обложка 600x600
+# ~100 КБ, значит лимит байтов обычно срабатывает раньше.
+MAX_DISK_CACHE_FILES = 500
+MAX_DISK_CACHE_BYTES = 100 * 1024 * 1024
 
 # Яндекс отдаёт только фиксированные квадратные превью (плюс 'orig'). Если
 # запрошенного размера нет (например 500x500), API отвечает 404, а не отдаёт
@@ -237,6 +245,10 @@ class CoverDownloader:
                             f.write(cover_data.data)
                     except OSError as e:
                         logger.debug(f"Не удалось сохранить кэш обложки: {e}")
+                    else:
+                        # лёгкая чистка после записи: держим ~/.ymd/covers в
+                        # лимитах MAX_DISK_CACHE_FILES / MAX_DISK_CACHE_BYTES
+                        prune_disk_cache(self.cache_dir)
                 logger.debug(f"Обложка скачана: {len(cover_data.data)} байт ({candidate})")
                 self._warn_native_size(cover_uri, size, cover_data)
                 return cover_data
@@ -298,3 +310,79 @@ class CoverDownloader:
         for file in self.cache_dir.glob("*.cache"):
             file.unlink()
         logger.debug("Кэш обложек очищен")
+
+
+def prune_disk_cache(
+    cache_dir: Path,
+    max_files: int | None = None,
+    max_bytes: int | None = None,
+) -> int:
+    """
+    Вытесняет самые старые файлы *.cache, пока кэш не уложится в лимиты.
+
+    Сортировка по mtime (старые первыми); обложка перезаписывается редко, а
+    mtime файла = момент его записи, поэтому LRU по времени — достаточная
+    политика для дискового кэша. Ошибки ФС не пробрасываются: чистка кэша не
+    должна ронять скачивание.
+
+    Returns:
+        Число удалённых файлов (0 — чистить нечего).
+    """
+    if max_files is None:
+        max_files = MAX_DISK_CACHE_FILES
+    if max_bytes is None:
+        max_bytes = MAX_DISK_CACHE_BYTES
+    removed = 0
+    try:
+        entries: list[tuple[float, int, Path]] = []
+        for file in cache_dir.glob("*.cache"):
+            try:
+                stat = file.stat()
+            except OSError:
+                continue
+            entries.append((stat.st_mtime, stat.st_size, file))
+        total_bytes = sum(size for _mtime, size, _file in entries)
+        entries.sort(key=lambda item: item[0])  # старые первыми
+        while entries and (len(entries) > max_files or total_bytes > max_bytes):
+            _mtime, size, file = entries.pop(0)
+            try:
+                file.unlink()
+            except OSError as e:
+                logger.debug(f"Не удалось вытеснить кэш обложки {file}: {e}")
+                continue
+            total_bytes -= size
+            removed += 1
+    except OSError as e:
+        logger.debug(f"Чистка кэша обложек не удалась: {e}")
+    if removed:
+        logger.debug(f"Кэш обложек: вытеснено {removed} старых файлов")
+    return removed
+
+
+def clear_cover_cache(cache_dir: Path | None = None) -> tuple[int, int]:
+    """
+    --clear-cache: удаляет СОДЕРЖИМОЕ ~/.ymd/covers и возвращает (файлов, байт).
+
+    Трогает только файлы внутри каталога кэша обложек: ~/.ymd/.env и
+    ~/.ymd/config.ini — соседние файлы, под удаление не попадают никогда.
+    Отсутствующий каталог — не ошибка (кэш и так пуст).
+    """
+    directory = cache_dir if cache_dir is not None else Path.home() / ".ymd" / "covers"
+    files = 0
+    total_bytes = 0
+    if not directory.is_dir():
+        return 0, 0
+    for entry in sorted(directory.iterdir()):
+        if not entry.is_file():
+            continue  # подкаталоги не трогаем
+        try:
+            size = entry.stat().st_size
+            entry.unlink()
+        except OSError as e:
+            logger.warning(f"Не удалось удалить {entry}: {e}")
+            continue
+        files += 1
+        total_bytes += size
+    with suppress(OSError):
+        directory.rmdir()  # каталог удалится, если опустел; иначе молча оставляем
+    return files, total_bytes
