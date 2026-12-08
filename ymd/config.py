@@ -86,6 +86,11 @@ class AppConfig:
     album_id: int | None = None
     playlist_id: str | None = None
     artist_id: int | None = None
+    batch_file: str | None = None  # --batch-file FILE: список ссылок по строке на ссылку
+    # --limit N: не более первых N треков каждого источника (после --reverse)
+    limit: int | None = None
+    # --reverse: развернуть порядок треков источника перед --limit
+    reverse: bool = False
 
     # --- Аутентификация ---
     token: str | None = None
@@ -112,6 +117,11 @@ class AppConfig:
     save_unavailable: bool = False  # сохранять список недоступных треков в файл
     list_only: bool = False  # только сохранить список треков, ничего не скачивать
     recheck: bool = False  # проверить реальные битрейты скачанных MP3 (mutagen)
+    raw_bitrates: bool = False  # --recheck без округления к стандартной сетке битрейтов
+    dry_run: bool = False  # предпросмотр плана путей без скачивания и записи файлов
+    download_archive: str | None = None  # --download-archive FILE: ID скачанных треков
+    write_m3u: bool = False  # --write-m3u: плейлист .m3u8 рядом со скачанными треками
+    clear_cache: bool = False  # --clear-cache: очистить ~/.ymd/covers (можно и без источника)
 
     # --- Метаданные ---
     embed_cover: bool = True  # встраивать обложку в файл (--no-embed-cover выключает)
@@ -125,6 +135,7 @@ class AppConfig:
     timeout: int = 20  # таймаут запроса, секунд
     proxy_url: str | None = None  # прокси для запросов (socks5://... и т.п.)
     no_check_certificate: bool = False  # отключить проверку SSL-сертификатов
+    no_progress: bool = False  # --no-progress: не рисовать прогресс-бар загрузки
 
     # --- Прочее ---
     debug: bool = False

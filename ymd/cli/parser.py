@@ -8,12 +8,13 @@ validates values and converts the namespace into a typed
 from __future__ import annotations
 
 import argparse
+import configparser
 import os
 import shutil
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ymd import __version__
 from ymd.config import (
@@ -177,6 +178,46 @@ def _compatibility_level_arg(value: str) -> int:
     return number
 
 
+# Ключи config.ini, которые задают источник: в конфиге запрещены.
+_CONFIG_SOURCE_KEYS = frozenset(
+    {"url", "track-id", "album-id", "artist-id", "playlist-id", "batch-file"}
+)
+
+# Поддерживаемые ключи config.ini (секция [ymd]): ключ (дефисы или
+# подчёркивания) -> (имя argparse dest, обработчик значения). Обработчик:
+# строка 'flag'/'str' — простой разбор, иначе — функция-валидатор CLI.
+_CONFIG_FILE_KEYS: dict[str, tuple[str, Any]] = {
+    "quality": ("quality", _quality_arg),
+    "force-mp3": ("force_mp3", "flag"),
+    "dir": ("dir", "str"),
+    "path-pattern": ("path_pattern", "str"),
+    "compatibility-level": ("compatibility_level", _compatibility_level_arg),
+    "overwrite": ("overwrite", "flag"),
+    "skip-existing": ("skip_existing", "flag"),
+    "unsafe-path": ("unsafe_path", "flag"),
+    "stick-to-artist": ("stick_to_artist", "flag"),
+    "only-music": ("only_music", "flag"),
+    "embed-cover": ("embed_cover", "flag"),
+    "cover-resolution": ("cover_resolution", _cover_resolution_arg),
+    "lyrics-format": ("lyrics_format", _lyrics_format_arg),
+    "tries": ("tries", _positive_int),
+    "retry-delay": ("retry_delay", _non_negative_int),
+    "delay": ("delay", _non_negative_float),
+    "timeout": ("timeout", _positive_int),
+    "proxy": (
+        "proxy",
+        "str",
+    ),  # dest у --proxy — 'proxy' (AppConfig.proxy_url берётся из args.proxy)
+    "no-check-certificate": ("no_check_certificate", "flag"),
+    "no-progress": ("no_progress", "flag"),
+    # --limit/--reverse НАМЕРЕННО не поддерживаются в config.ini: глобальный
+    # лимит, забытый в конфиге, тихо обрезал бы каждый будущий источник.
+    "download-archive": ("download_archive", "str"),
+    "write-m3u": ("write_m3u", "flag"),
+    "raw-bitrates": ("raw_bitrates", "flag"),
+}
+
+
 def create_parser() -> argparse.ArgumentParser:
     """Create the one and only argument parser of the CLI."""
     parser = BannerArgumentParser(
@@ -256,6 +297,25 @@ def create_parser() -> argparse.ArgumentParser:
         metavar="PLAYLIST",
         help="playlist ID ('owner/kind' or UUID), or 'likes' for the 'My Music' playlist",
     )
+    sources.add_argument(
+        "--batch-file",
+        dest="batch_file",
+        metavar="FILE",
+        help=(
+            "file with one link per line (UTF-8, '#' at line start = comment); "
+            "all links are processed sequentially with a single client"
+        ),
+    )
+    group.add_argument(
+        "--clear-cache",
+        dest="clear_cache",
+        action="store_true",
+        help=(
+            "delete the contents of ~/.ymd/covers (cover cache only; .env and "
+            "config.ini are never touched) and exit, or clean it before "
+            "downloading when combined with a source"
+        ),
+    )
     group.add_argument(
         "--recheck",
         action="store_true",
@@ -263,6 +323,16 @@ def create_parser() -> argparse.ArgumentParser:
             "scan --dir for audio files (.mp3, .m4a, .mp4, .flac) and write a report "
             "of their real bitrates (read with mutagen); can be used on its own, "
             "without a source"
+        ),
+    )
+    group.add_argument(
+        "--raw-bitrates",
+        dest="raw_bitrates",
+        action="store_true",
+        help=(
+            "with --recheck, group by the exact bitrates reported by mutagen without "
+            "rounding (by default lossy bitrates snap to the standard grid: "
+            "64/65/66 -> ~64, 192/195 -> ~192)"
         ),
     )
 
@@ -352,6 +422,55 @@ def create_parser() -> argparse.ArgumentParser:
         dest="list_only",
         action="store_true",
         help="save the names of all found tracks to a file without downloading anything",
+    )
+    group.add_argument(
+        "--download-archive",
+        dest="download_archive",
+        metavar="FILE",
+        help=(
+            "keep the IDs of downloaded tracks in FILE (text, UTF-8) and skip "
+            "tracks already listed there before any API request (yt-dlp style)"
+        ),
+    )
+    group.add_argument(
+        "--write-m3u",
+        dest="write_m3u",
+        action="store_true",
+        help=(
+            "after downloading a source, write its playlist as UTF-8 .m3u8 "
+            "(#EXTM3U / #EXTINF) next to the tracks: into the subdirectory when "
+            "all files land in one folder, otherwise into --dir"
+        ),
+    )
+    group.add_argument(
+        "--limit",
+        dest="limit",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help=(
+            "process at most the first N tracks of each source (applied after "
+            "filters; combine with --reverse to take the last N added tracks)"
+        ),
+    )
+    group.add_argument(
+        "--reverse",
+        dest="reverse",
+        action="store_true",
+        help=(
+            "reverse the source track order before --limit (convenient for "
+            "grabbing the newest tracks of a playlist or 'My Music')"
+        ),
+    )
+    group.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        help=(
+            "preview mode: resolve the source, apply filters, number the tracks and "
+            "print the planned path of each track (download / skip / unavailable) "
+            "without tracks_file_info requests, audio downloads and any file writes"
+        ),
     )
     group.add_argument(
         "--save-unavailable",
@@ -473,6 +592,32 @@ def create_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="disable TLS certificate verification",
     )
+    group.add_argument(
+        "--no-progress",
+        dest="no_progress",
+        action="store_true",
+        help=(
+            "disable the single-line download progress bar (it is already off "
+            "when stdout is redirected; this also silences it on a terminal)"
+        ),
+    )
+
+    group = parser.add_argument_group("config file options")
+    group.add_argument(
+        "--config",
+        dest="config",
+        metavar="PATH",
+        help=(
+            "read settings from this INI file ([ymd] section) instead of the "
+            "default ~/.ymd/config.ini; command-line flags still win"
+        ),
+    )
+    group.add_argument(
+        "--no-config",
+        dest="no_config",
+        action="store_true",
+        help="ignore the default ~/.ymd/config.ini completely",
+    )
 
     group = parser.add_argument_group("logging options")
     group.add_argument(
@@ -516,6 +661,110 @@ def _load_env_token() -> str | None:
     return None
 
 
+def _prescan_config_args(
+    argv: Sequence[str], parser: argparse.ArgumentParser
+) -> tuple[str | None, bool]:
+    """Ищет --config PATH / --config=PATH / --no-config до основного разбора.
+
+    Нужен, чтобы defaults парсера (значения из config.ini) были установлены
+    до parse_args: приоритет CLI > config.ini > значения по умолчанию
+    тогда обеспечивается самим argparse (явный флаг перекрывает default).
+    """
+    config_path: str | None = None
+    no_config = False
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--no-config":
+            no_config = True
+        elif arg == "--config":
+            if index + 1 >= len(argv):
+                parser.error("--config требует путь к файлу")
+            config_path = argv[index + 1]
+            index += 1
+        elif arg.startswith("--config="):
+            config_path = arg.split("=", 1)[1]
+        index += 1
+    return config_path, no_config
+
+
+def _config_bool(name: str, raw: str) -> bool:
+    """Разбирает булево значение config.ini ('true/false', '1/0', 'yes/no', 'on/off')."""
+    value = str(raw).strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise argparse.ArgumentTypeError(f"{name} must be a boolean (true/false, got '{raw}')")
+
+
+def _load_config_file(path: Path, parser: argparse.ArgumentParser) -> dict[str, Any]:
+    """
+    Читает секцию [ymd] INI-файла и возвращает {argparse dest: значение}.
+
+    Ключи допускаются с дефисами и подчёркиваниями (skip-existing ==
+    skip_existing); значения проходят те же валидаторы, что и CLI. Любая
+    ошибка разбора — parser.error() (rc=2) с понятным текстом. Ключ 'token'
+    запрещён: печатается WARNING, значение НЕ читается и не попадает в конфиг.
+    """
+    cp = configparser.ConfigParser(interpolation=None)
+    try:
+        # utf-8-sig: файл из Блокнота может иметь BOM; interpolation=None —
+        # URL прокси с '%' не должен ломать разбор
+        cp.read(path, encoding="utf-8-sig")
+    except (OSError, configparser.Error, UnicodeDecodeError) as e:
+        parser.error(f"не удалось прочитать конфиг {path}: {e}")
+    if not cp.has_section("ymd"):
+        return {}
+
+    values: dict[str, Any] = {}
+    for key, raw in cp.items("ymd"):
+        name = key.strip().replace("_", "-").lower()
+        if name == "token":
+            # Значение намеренно не читаем и не печатаем — только напоминание.
+            print(
+                "WARNING: ключ 'token' в config.ini запрещён — храните токен в "
+                "~/.ymd/.env (YANDEX_MUSIC_TOKEN); значение проигнорировано."
+            )
+            continue
+        if name in _CONFIG_SOURCE_KEYS:
+            parser.error(
+                f"источники в config.ini не задаются: [{name}] в секции [ymd] "
+                "(укажите --url/--track-id/--album-id/--artist-id/--playlist-id/"
+                "--batch-file в командной строке)"
+            )
+        spec = _CONFIG_FILE_KEYS.get(name)
+        if spec is None:
+            parser.error(f"неизвестный ключ config.ini: {key} (секция [ymd])")
+        dest, kind = spec
+        try:
+            if kind == "flag":
+                values[dest] = _config_bool(name, raw)
+            elif kind == "str":
+                values[dest] = str(raw)
+            else:
+                values[dest] = kind(str(raw))
+        except argparse.ArgumentTypeError as e:
+            parser.error(f"неверное значение ключа '{name}' в конфиге {path}: {e}")
+    return values
+
+
+def _resolve_config_path(argv: Sequence[str], parser: argparse.ArgumentParser) -> Path | None:
+    """Путь к config.ini по --config/--no-config или None (файла нет вовсе)."""
+    config_path, no_config = _prescan_config_args(argv, parser)
+    if no_config and config_path:
+        parser.error("--no-config несовместим с --config")
+    if no_config:
+        return None
+    if config_path:
+        path = Path(config_path)
+        if not path.is_file():
+            parser.error(f"--config: файл не найден: {config_path}")
+        return path
+    default_path = Path.home() / ".ymd" / "config.ini"
+    return default_path if default_path.is_file() else None
+
+
 def parse_args(
     argv: Sequence[str] | None = None,
 ) -> tuple[argparse.ArgumentParser, AppConfig]:
@@ -529,6 +778,13 @@ def parse_args(
         argv = sys.argv[1:]
 
     parser = create_parser()
+
+    # Конфиг-файл: значения из [ymd] становятся defaults парсера, поэтому
+    # приоритет CLI > config.ini > значения по умолчанию соблюдается.
+    config_path = _resolve_config_path(argv, parser)
+    if config_path is not None:
+        parser.set_defaults(**_load_config_file(config_path, parser))
+
     args = parser.parse_args(argv)
 
     # Иерархия токена: флаг --token > переменная окружения YANDEX_MUSIC_TOKEN >
@@ -541,6 +797,7 @@ def parse_args(
         album_id=args.album_id,
         playlist_id=args.playlist_id,
         artist_id=args.artist_id,
+        batch_file=args.batch_file,
         token=token,
         output_dir=args.dir,
         path_pattern=args.path_pattern,
@@ -555,6 +812,14 @@ def parse_args(
         save_unavailable=args.save_unavailable,
         list_only=args.list_only,
         recheck=args.recheck,
+        raw_bitrates=args.raw_bitrates,
+        dry_run=args.dry_run,
+        download_archive=args.download_archive,
+        write_m3u=args.write_m3u,
+        clear_cache=args.clear_cache,
+        limit=args.limit,
+        reverse=args.reverse,
+        no_progress=args.no_progress,
         embed_cover=args.embed_cover,
         cover_resolution=args.cover_resolution,
         lyrics_format=args.lyrics_format,

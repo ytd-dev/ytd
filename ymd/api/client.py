@@ -8,7 +8,9 @@ import logging
 import os
 import time
 import warnings
-from datetime import date, timedelta
+from collections.abc import Callable
+from datetime import date, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -29,6 +31,67 @@ _INSECURE_WARNING_SHOWN = False
 # Размер порции при потоковой загрузке аудио: 256 KiB достаточно, чтобы
 # не гонять лишний раз системные вызовы и не держать в памяти весь трек.
 CHUNK_SIZE = 256 * 1024
+
+# Потолок паузы на 429 Too Many Requests, секунд: Retry-After сервера может
+# обещать часы, но держать процесс ради этого мы не можем — после потолок
+# пауза ограничена, а попытки продолжаются в рамках --tries.
+MAX_BACKOFF_DELAY = 60.0
+
+
+class RateLimitError(yandex_music.exceptions.NetworkError):
+    """
+    HTTP 429 Too Many Requests.
+
+    В библиотеке yandex-music 429 превращается в обычный NetworkError и
+    заголовок Retry-After теряется (см. _handle_error_response в
+    yandex_music/utils/request_base.py); здесь поднимаем свой класс, чтобы
+    _retry_sleep уважал серверную паузу.
+
+    Args:
+        message: текст ошибки (сообщение из тела ответа, если распознано)
+        retry_after: пауза из заголовка Retry-After в секундах либо None
+    """
+
+    def __init__(self, message: str = "", retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    """
+    Заголовок Retry-After → секунды паузы либо None (нет/не распознан).
+
+    Формат по RFC 9110: целые секунды ('30') либо HTTP-дата
+    ('Wed, 21 Oct 2015 07:28:00 GMT'). Отрицательные и невалидные значения
+    → None или 0.
+    """
+    if not value:
+        return None
+    text = value.strip()
+    try:
+        seconds = float(text)
+    except ValueError:
+        pass
+    else:
+        return max(seconds, 0.0)
+    with contextlib.suppress(TypeError, ValueError, OverflowError):
+        moment = parsedate_to_datetime(text)
+        if moment.tzinfo is None:
+            return None
+        delta = (moment - datetime.now(timezone.utc)).total_seconds()
+        return max(delta, 0.0)
+    return None
+
+
+def _content_length(response: requests.Response) -> int | None:
+    """Content-Length ответа как положительное int либо None (нет/мусор/0)."""
+    headers = getattr(response, "headers", None) or {}
+    raw = headers.get("Content-Length")
+    try:
+        size = int(str(raw))
+    except (TypeError, ValueError):
+        return None
+    return size if size > 0 else None
 
 
 class ConfiguredRequest(Request):
@@ -86,21 +149,71 @@ class ConfiguredRequest(Request):
         except requests.RequestException as e:
             raise yandex_music.exceptions.NetworkError(str(e)) from e
 
+        if response.status_code == HTTPStatus.TOO_MANY_REQUESTS:
+            # 429 обрабатываем сами: библиотека теряет Retry-After
+            # (см. RateLimitError), а паузу должен диктовать сервер.
+            headers = getattr(response, "headers", None) or {}
+            raise RateLimitError(
+                self._rate_limit_message(response),
+                retry_after=_parse_retry_after(headers.get("Retry-After")),
+            )
         if not HTTPStatus.OK <= response.status_code < HTTPStatus.MULTIPLE_CHOICES:
             # 401/403 → UnauthorizedError, 400 → BadRequestError,
-            # 404 → NotFoundError, остальное (429/5xx) → NetworkError.
+            # 404 → NotFoundError, остальное (5xx) → NetworkError.
             self._handle_error_response(response.status_code, response.content)
         return response
 
+    def _rate_limit_message(self, response: requests.Response) -> str:
+        """Текст ошибки 429: сообщение из JSON-тела ответа, если распознаётся."""
+        try:
+            parsed = self._parse(response.content)
+            if parsed is not None:
+                message = parsed.get_error()
+                if message:
+                    return f"429 Too Many Requests: {message}"
+        except (
+            yandex_music.exceptions.YandexMusicError,
+            AttributeError,
+            ValueError,
+        ):  # noqa: PERF203 — тело/клиент могут быть неполными (тесты, нестандартный Request)
+            pass
+        return "429 Too Many Requests"
+
     def _retry_sleep(self, attempt: int, error: Exception) -> None:
-        """Пауза перед повтором; при исчерпании попыток пробрасывает ошибку."""
+        """
+        Пауза перед повтором; при исчерпании попыток пробрасывает ошибку.
+
+        429 (RateLimitError): если сервер прислал Retry-After — спим ровно
+        столько (но не дольше MAX_BACKOFF_DELAY); иначе — экспоненциальный
+        backoff от --retry-delay с тем же потолком. При --retry-delay 0 не
+        спим вовсе (нулевая задержка для тестов/пакетных прогонов).
+        Обычные сетевые сбои/5xx: как раньше — фиксированный --retry-delay.
+        """
         if self.tries and attempt >= self.tries:
             logger.error(f"Запрос не удался после {attempt} попыток: {error}")
             raise error
-        logger.warning(
-            f"Сетевая ошибка (попытка {attempt}): {error}. Повтор через {self.retry_delay} с..."
-        )
-        time.sleep(self.retry_delay)
+
+        try:
+            delay = float(self.retry_delay)
+        except (
+            TypeError,
+            ValueError,
+        ):  # --retry-delay валидируется парсером; защита на всякий случай
+            delay = 0.0
+        reason = f"Сетевая ошибка: {error}"
+        if isinstance(error, RateLimitError):
+            if error.retry_after is not None:
+                delay = min(error.retry_after, MAX_BACKOFF_DELAY)
+                reason = f"429 Too Many Requests: сервер попросил паузу {error.retry_after:g} с"
+            else:
+                # экспоненциальный backoff; 2**min(...) — чтобы не считать
+                # гигантские степени при tries=0 (бесконечные попытки)
+                delay = min(self.retry_delay * (2 ** min(attempt - 1, 20)), MAX_BACKOFF_DELAY)
+                reason = "429 Too Many Requests: экспоненциальная пауза (нет Retry-After)"
+
+        logger.warning(f"{reason} (попытка {attempt}). Повтор через {delay:g} с...")
+        if delay > 0:
+            time.sleep(delay)
 
     def _request_wrapper(self, *args: Any, **kwargs: Any) -> bytes:
         if not self.verify:
@@ -140,6 +253,7 @@ class ConfiguredRequest(Request):
         *,
         timeout: int | None = None,
         chunk_size: int = CHUNK_SIZE,
+        on_progress: Callable[[int, int | None], None] | None = None,
     ) -> int:
         """
         Качает url потоком в открытый бинарный файл, не держа тело в памяти.
@@ -154,6 +268,10 @@ class ConfiguredRequest(Request):
             destination: открытый на запись бинарный файл (обычно '.part')
             timeout: таймаут ожидания одной порции, секунд (по умолчанию — из настроек)
             chunk_size: размер порции, байт
+            on_progress: callback (скачано_байт, всего_байт или None),
+                вызывается после каждой порции и один раз в конце; при
+                повторе отсчёт идёт заново с нуля. Всего — из заголовка
+                Content-Length (положительное число), иначе None.
 
         Returns:
             Число записанных байтов.
@@ -176,11 +294,16 @@ class ConfiguredRequest(Request):
             response: requests.Response | None = None
             try:
                 response = self._http_request("GET", url, **kwargs)
+                total = _content_length(response)
                 written = 0
                 for chunk in response.iter_content(chunk_size=chunk_size):
                     if chunk:
                         destination.write(chunk)
                         written += len(chunk)
+                        if on_progress is not None:
+                            on_progress(written, total)
+                if on_progress is not None:
+                    on_progress(written, total)  # финальное обновление (100%)
                 destination.flush()
                 return written
             except (

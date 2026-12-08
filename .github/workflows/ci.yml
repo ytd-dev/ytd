@@ -1,0 +1,51 @@
+# CI для YMD: линтер, типы и тесты на Linux и Windows.
+#
+# Тесты полностью офлайн (сеть и subprocess блокируются в tests/conftest.py),
+# поэтому секреты workflow'у не нужны. На ubuntu-latest дополнительно ставим
+# системный ffmpeg, чтобы интеграционные тесты tests/test_ffmpeg_integration.py
+# реально прогонялись (на Windows и без ffmpeg они помечаются как integration
+# и пропускаются при отсутствии бинарника).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.12", "3.14"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install FFmpeg (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Install package and tooling
+        run: |
+          python -m pip install --upgrade pip
+          pip install . pytest mypy ruff
+
+      - name: Ruff
+        run: ruff check ymd tests
+
+      - name: Mypy
+        run: mypy ymd
+
+      - name: Pytest
+        run: pytest -q

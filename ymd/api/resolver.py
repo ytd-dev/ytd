@@ -506,7 +506,7 @@ class LinkResolver:
 
         raise ResolveError(f"Плейлист не найден: {playlist_id}")
 
-    def _resolve_liked_playlist(self, owner: str | None = None) -> LikedPlaylist:
+    def _resolve_liked_playlist(self, owner: str | None = None) -> Any:
         """
         Разрешает плейлист «Мне нравится».
 
@@ -516,20 +516,17 @@ class LinkResolver:
         корректна только для своего аккаунта; для чужого сразу даём понятную
         ошибку, а не тихо подменяем чужие лайки своими (дефект PR10).
         Публичные чужие «Мне нравится» скачиваются по их собственному UUID:
-        https://music.yandex.ru/playlists/lk.<uuid>.
+        https://music.yandex.ru/playlists/lk.<uuid>. Для чужого логина сначала
+        пробуется старый маршрут users/<login>/playlists/3 (v0.0.4, см.
+        _resolve_foreign_likes); если и он не отвечает — прежняя ошибка
+        с подсказкой.
 
         users_likes_tracks() возвращает TracksList с краткими треками
         (у них нет title/artists), поэтому полноценные Track догружаются
         пакетами по 50 ID через client.tracks() — быстрее, чем fetch_track().
         """
         if owner is not None and not self._is_self_owner(owner):
-            raise ResolveError(
-                f"Чужие «Мне нравится» (users/{owner}/playlists/likes) через API "
-                f"не получаются: маршрута /users/<login>/playlists/likes у API нет. "
-                f"Скачайте плейлист по его собственному UUID: "
-                f"https://music.yandex.ru/playlists/lk.<uuid> "
-                f"(кнопка «Поделиться» на странице «Мне нравится»)"
-            )
+            return self._resolve_foreign_likes(owner)
         try:
             likes = self.client.users_likes_tracks()
         except Exception as e:
@@ -550,6 +547,38 @@ class LinkResolver:
                 full_tracks.extend(short_tracks[i : i + 50])
 
         return LikedPlaylist(full_tracks)
+
+    def _resolve_foreign_likes(self, owner: str) -> Any:
+        """
+        Фоллбэк для чужого users/<login>/playlists/likes (v0.0.4).
+
+        Старый маршрут GET /users/<login>/playlists/3 у Яндекса иногда всё ещё
+        отдаёт плейлист «Мне нравится» пользователя, поэтому сначала пробуем его
+        (client.users_playlists(3, user_id=<login>)). Если плейлист найден —
+        возвращаем его как обычный Playlist (SourceType.PLAYLIST, тип определяется
+        в _as_playlist_resolved). Если API ответил NotFoundError/UnauthorizedError
+        или вернул пусто — прежний ResolveError с подсказкой про lk.<uuid> и
+        …/playlists/3.
+        """
+        try:
+            playlist = self.client.users_playlists(3, user_id=owner)
+        except yandex_music.exceptions.YandexMusicError as e:
+            raise self._foreign_likes_error(owner) from e
+        if not playlist:
+            raise self._foreign_likes_error(owner)
+        print(f"INFO: чужие «Мне нравится» получены по старому маршруту users/{owner}/playlists/3")
+        return playlist
+
+    @staticmethod
+    def _foreign_likes_error(owner: str) -> ResolveError:
+        """Ошибка чужого likes: старый маршрут kind=3 не сработал — подсказка альтернатив."""
+        return ResolveError(
+            f"Чужие «Мне нравится» (users/{owner}/playlists/likes) через API не получаются: "
+            f"старый маршрут users/{owner}/playlists/3 не вернул плейлист. "
+            f"Возьмите постоянный адрес плейлиста: https://music.yandex.ru/playlists/lk.<uuid> "
+            f"(кнопка «Поделиться» на странице «Мне нравится») или ссылку "
+            f"https://music.yandex.ru/users/{owner}/playlists/3"
+        )
 
     def _resolve_playlist_html(self, playlist_id: str) -> Any:
         """

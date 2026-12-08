@@ -3,7 +3,9 @@
 конвертация по плану, теги/обложки/тексты, статистика и отчёты.
 """
 
+import contextlib
 import logging
+import sys
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -15,6 +17,7 @@ import yandex_music.exceptions
 from yandex_music import Client, FileDownloadInfo, Track
 
 from ymd.config import AppConfig
+from ymd.core.archive import DownloadArchive
 from ymd.core.converter import AudioConverter
 from ymd.core.quality import (
     NATIVE_EXTENSIONS,
@@ -29,6 +32,7 @@ from ymd.filesystem.paths import (
     SourceType,
     ensure_directory,
     get_unique_filename,
+    sanitize_filename,
     select_default_pattern,
 )
 from ymd.metadata.covers import CoverData, CoverDownloader
@@ -50,8 +54,88 @@ SELECTION_PLACEHOLDERS = ("{bitrate}", "{extension}", "{extension_no_dot}")
 
 STATUS_DOWNLOADED = "downloaded"
 STATUS_SKIPPED = "skipped"
+
+
+class _ProgressReporter:
+    """
+    Компактный однострочный прогресс загрузки через '\\r' (--no-progress выключает).
+
+    Обновление не чаще раза в 0.1 с (промежуточные порции пропускаются, но
+    финальное обновление с downloaded == total проходит всегда), перед каждой
+    перерисовкой строка чисто стирается пробелами. После завершения или ошибки
+    вызывающий код обязан вызвать clear() — чтобы FFmpeg-вывод и последующие
+    логи не прилипали к хвосту прогресса.
+    """
+
+    PROGRESS_INTERVAL = 0.1
+
+    def __init__(self, stream: Any | None = None) -> None:
+        # stream —=sys.stdout (заменяется в тестах через monkeypatch sys.stdout)
+        self._stream = stream if stream is not None else sys.stdout
+        self._start = time.monotonic()
+        self._last_render = 0.0
+        self._last_len = 0
+
+    def update(self, downloaded: int, total: int | None) -> None:
+        """Перерисовать строку прогресса (с троттлингом промежуточных кадров)."""
+        now = time.monotonic()
+        finished = total is not None and total > 0 and downloaded >= total
+        if not finished and now - self._last_render < self.PROGRESS_INTERVAL:
+            return
+        self._last_render = now
+        elapsed = max(now - self._start, 1e-6)
+        speed_mbs = downloaded / elapsed / 1e6
+        megabytes = downloaded / 1e6
+        if total and total > 0:
+            percent = downloaded * 100 // total
+            text = f"  {megabytes:.1f} / {total / 1e6:.1f} MB ({percent}%) • {speed_mbs:.1f} MB/s"
+        else:
+            text = f"  {megabytes:.1f} MB • {speed_mbs:.1f} MB/s"
+        self._clear()
+        self._stream.write(text)
+        with contextlib.suppress(ValueError, OSError):
+            self._stream.flush()
+        self._last_len = len(text)
+
+    def clear(self) -> None:
+        """Чисто стереть строку прогресса (вызывается в finally загрузки)."""
+        self._clear()
+        self._last_len = 0
+
+    def _clear(self) -> None:
+        if self._last_len:
+            self._stream.write("\r" + " " * self._last_len + "\r")
+            with contextlib.suppress(ValueError, OSError):
+                self._stream.flush()
+
+
+def _make_progress_reporter(config: AppConfig) -> _ProgressReporter | None:
+    """
+    Прогресс-репортёр, если он уместен: не --no-progress и stdout — терминал.
+
+    При перенаправлении вывода (isatty() == False) прогресс не рисуем: '\\r'
+    и перерисовки только замусорили бы лог/файл.
+    """
+    if config.no_progress:
+        return None
+    isatty = getattr(sys.stdout, "isatty", None)
+    if isatty is None or not isatty():
+        return None
+    return _ProgressReporter()
+
+
 STATUS_UNAVAILABLE = "unavailable"
 STATUS_ERROR = "error"
+# --dry-run: трек запланирован к скачиванию (файл при этом НЕ создаётся).
+STATUS_PLAN = "plan"
+
+# Стандартная сетка lossy-битрейтов (кбит/с), к которой приводятся фактические
+# значения в --recheck: AAC 64/65/66 схлопываются в ~64, 192/195 — в ~192.
+LOSSY_BITRATE_GRID = (32, 48, 64, 96, 128, 160, 192, 256, 320)
+
+# Допуск схлопывания к сетке: значение берётся с ближайшим узлом сетки, только
+# если отклонение не больше этой доли (12% — 66→64, но 11 не станет 32).
+BITRATE_SNAP_TOLERANCE = 0.12
 
 
 @dataclass
@@ -147,10 +231,20 @@ class TrackDownloader:
         self._listing_cache: dict[Path, dict[str, str]] = {}
         # Кэш ответа «нужен ли ответ API для формирования имени файла».
         self._pattern_needs_selection: bool | None = None
+        # Кэш полных объектов альбомов для обогащения метаданных
+        # (подкасты/аудиокниги): {album_id: Album | None}. None означает
+        # «обогащение не удалось» — повторных запросов на тот же альбом нет.
+        self._album_meta_cache: dict[str, Any] = {}
         # Название плейлиста-источника для плейсхолдера {playlist}: задаёт
         # cli/main.py из ResolvedSource.playlist_title (см. api/resolver.py).
         # Вне плейлистов пусто — {playlist} раскрывается в пустую строку.
         self.playlist_title: str = ""
+        # Архив скачанных треков (--download-archive FILE) либо None.
+        self.archive: DownloadArchive | None = (
+            DownloadArchive(config.download_archive) if config.download_archive else None
+        )
+        # Результаты последнего download_tracks (для --write-m3u).
+        self.last_results: list[DownloadResult] = []
 
     # ------------------------------------------------------------- file info
 
@@ -323,14 +417,41 @@ class TrackDownloader:
         encrypted = info.transport == "encraw" and bool(info.key)
 
         if stream_to is not None and not encrypted:
+            progress = _make_progress_reporter(self.config)
             try:
                 with part_path.open("wb") as handle:
-                    return int(stream_to(info.url, handle, timeout=self.config.timeout))
+                    return int(
+                        stream_to(
+                            info.url,
+                            handle,
+                            timeout=self.config.timeout,
+                            on_progress=progress.update if progress is not None else None,
+                        )
+                    )
             except BaseException:
                 self._discard_partial([part_path])
                 raise
+            finally:
+                # строка прогресса стирается и при успехе, и при ошибке/Ctrl+C,
+                # чтобы следующий вывод (FFmpeg, теги, логи) не прилипал к ней
+                if progress is not None:
+                    progress.clear()
 
-        data = info.download_bytes(timeout=self.config.timeout)
+        if encrypted:
+            try:
+                data = info.download_bytes(timeout=self.config.timeout)
+            except (yandex_music.exceptions.YandexMusicError, ImportError) as e:
+                if _is_missing_crypto(e):
+                    self._discard_partial([part_path])
+                    raise DownloadError(
+                        "Не удалось расшифровать поток encraw: не установлен пакет "
+                        "cryptography. Установите его командой "
+                        'pip install "ymd[crypto]" (или pip install cryptography) '
+                        "и повторите запуск."
+                    ) from e
+                raise
+        else:
+            data = info.download_bytes(timeout=self.config.timeout)
         if not data:
             return 0
         try:
@@ -419,6 +540,15 @@ class TrackDownloader:
         """
         if track is None:
             return DownloadResult(STATUS_ERROR, message="Трек отсутствует (None)")
+
+        # 0. Архив (--download-archive): до раскрытия TrackShort, до проверки
+        # доступности, до tracks_file_info и файловой системы — уже скачанные
+        # треки стоят ноль сетевых запросов.
+        if self.archive is not None and self.archive.contains(track):
+            print(f"[{index}/{total}] ⏭️ Пропущено (в архиве): {_display_title(track)}")
+            return DownloadResult(
+                STATUS_SKIPPED, track=track, message="Трек уже в архиве (--download-archive)"
+            )
 
         full: Track = track
 
@@ -632,6 +762,9 @@ class TrackDownloader:
             print(f"  ⚠️ Теги не записаны: {e}")
 
         self._register_downloaded(final_path)
+        if self.archive is not None:
+            # Дописываем в архив только после успешного сохранения файла
+            self.archive.add(full, comment=_display_title(full))
         return DownloadResult(STATUS_DOWNLOADED, track=full, path=final_path)
 
     def download_tracks(
@@ -652,14 +785,19 @@ class TrackDownloader:
         if track_numbers:
             self._global_numbers.update({str(k): int(v) for k, v in track_numbers.items()})
         tracks = list(tracks)
+        # Метаданные подкастов/аудиокниг из листинга артиста бывают неполными:
+        # один батч-запрос补齐 year/genre перед скачиванием (кэш по album_id).
+        self.enrich_album_metadata(tracks)
         # Сквозные номера нужны, чтобы в многотомных релизах не повторялись
         # и номера, и имена файлов (см. prepare_track_numbers).
         self.prepare_track_numbers(tracks)
         total = len(tracks)
         stats = DownloadStats()
+        self.last_results = []
 
         for i, track in enumerate(tracks, start=1):
             result = self.download_track(track, index=i, total=total)
+            self.last_results.append(result)
             stats.add(result)
             if result.status == STATUS_ERROR:
                 print(f"  ❌ {result.message}")
@@ -719,6 +857,149 @@ class TrackDownloader:
 
         # TEXT: текст только встраивается в теги, отдельного файла нет (как в PR8)
         return self.lyrics_downloader.download_lyrics(track, format_type="TEXT")
+
+    # --------------------------------------------------- metadata enrichment
+
+    def enrich_album_metadata(self, tracks: Iterable[Any]) -> int:
+        """
+        Батч-обогащение метаданных треков с неполными объектами альбома.
+
+        Треки из листинга артиста (подкасты, аудиокниги и релизы с урезанными
+        объектами) иногда приходят без year/genre. Для каждого такого альбома
+        (при наличии album.id) данные добираются ОДНИМ батч-запросом
+        client.albums() на все ID сразу; результат кэшируется по album_id —
+        на 100 выпусков одного подкаста делается 1 запрос, а не 100.
+
+        Сетевые ошибки при обогащении не роняют загрузку: печатается WARNING,
+        треки обрабатываются с исходными (неполными) объектами.
+
+        Returns:
+            Число треков, у которых удалось дополнить метаданные.
+        """
+        pending = self._pending_enrichment_album_ids(tracks)
+        if not pending:
+            return 0
+
+        self._fetch_albums_for_enrichment(pending)
+
+        patched = 0
+        for track in tracks:
+            album = _first_album(track)
+            if album is None:
+                continue
+            album_id = str(getattr(album, "id", "") or "")
+            if self._patch_track_album(album, self._album_meta_cache.get(album_id)):
+                patched += 1
+        return patched
+
+    def _pending_enrichment_album_ids(self, tracks: Iterable[Any]) -> list[str]:
+        """ID альбомов треков без year/genre, ещё не прошедших обогащение (без дублей)."""
+        pending: list[str] = []
+        seen: set[str] = set()
+        for track in tracks:
+            album = _first_album(track)
+            if album is None:
+                continue
+            album_id = str(getattr(album, "id", "") or "")
+            if not album_id or album_id in self._album_meta_cache or album_id in seen:
+                continue
+            if getattr(album, "year", None) and getattr(album, "genre", None):
+                continue
+            seen.add(album_id)
+            pending.append(album_id)
+        return pending
+
+    @staticmethod
+    def _patch_track_album(album: Any, full: Any) -> bool:
+        """Дописывает в album отсутствующие year/genre из полного объекта; True, если что-то изменилось."""
+        if full is None:
+            return False
+        changed = False
+        if not getattr(album, "year", None) and getattr(full, "year", None):
+            album.year = full.year
+            changed = True
+        if not getattr(album, "genre", None) and getattr(full, "genre", None):
+            album.genre = full.genre
+            changed = True
+        return changed
+
+    def _fetch_albums_for_enrichment(self, album_ids: list[str]) -> None:
+        """Один батч client.albums() (пакетами по 50); ошибки — WARNING, без падения."""
+        try:
+            for i in range(0, len(album_ids), 50):
+                chunk: list[str | int] = list(album_ids[i : i + 50])
+                batch = self.client.albums(chunk) or []
+                for album in batch:
+                    if album is not None:
+                        self._album_meta_cache[str(album.id)] = album
+        except yandex_music.exceptions.YandexMusicError as e:
+            # обогащение — косметика: трек скачается и без year/genre
+            logger.warning(f"Метаданные альбомов не обогащены (продолжаем с исходными): {e}")
+        for album_id in album_ids:
+            # неудачи тоже кэшируем (None), чтобы не дёргать API повторно
+            self._album_meta_cache.setdefault(album_id, None)
+
+    # ------------------------------------------------------------- dry-run
+
+    def plan_download(
+        self, tracks: Iterable[Any], track_numbers: dict[str, int] | None = None
+    ) -> list[DownloadResult]:
+        """
+        --dry-run: план по каждому треку без запросов tracks_file_info, скачивания
+        аудио, создания папок и записи каких-либо файлов и отчётов.
+
+        Делает только чтение: считает нумерацию треков (prepare_track_numbers),
+        строит планируемые пути по --path-pattern (или контекстному шаблону) и
+        проверяет --skip-existing по списку каталога. Фильтры (--only-music,
+        --stick-to-artist) применяются на этапе сборки списка треков.
+
+        Returns:
+            Список DownloadResult со статусами plan/skipped/unavailable.
+        """
+        tracks = list(tracks)
+        if track_numbers:
+            self._global_numbers.update({str(k): int(v) for k, v in track_numbers.items()})
+        self.prepare_track_numbers(tracks)
+        total = len(tracks)
+        results: list[DownloadResult] = []
+        for i, track in enumerate(tracks, start=1):
+            results.append(self._plan_track(track, index=i, total=total))
+        return results
+
+    def _plan_track(self, track: Any, index: int, total: int) -> DownloadResult:
+        """План одного трека для --dry-run (только чтение, без записи на диск)."""
+        title_line = _display_title(track)
+
+        if getattr(track, "available", None) is False or getattr(track, "error", None):
+            print(f"[{index}/{total}] 🚫 Недоступен: {title_line}")
+            return DownloadResult(STATUS_UNAVAILABLE, track=track, message="Трек недоступен")
+
+        track_id = str(_track_field(track, "id") or "?")
+        number = self._global_numbers.get(track_id)
+        # Битрейт и расширение без tracks_file_info неизвестны: путь строим
+        # без расширения, --skip-existing сравнивает имена по stem.
+        track_info = self._build_track_info(track, None, track_number=number)
+        rel_path = self.namer.format_filename(track_info, self.path_pattern, extension="")
+        rel_path = self._reserve_path(rel_path, track_id)
+
+        # Архив в --dry-run только читается: файл не создаётся и не изменяется.
+        if self.archive is not None and self.archive.contains(track):
+            print(f"[{index}/{total}] ⏭️ Пропустил бы (уже в архиве): {title_line}")
+            return DownloadResult(
+                STATUS_SKIPPED, track=track, message="Трек уже в архиве (--download-archive)"
+            )
+
+        if self.config.skip_existing:
+            full_path = Path(self.config.output_dir) / rel_path
+            if self._is_already_downloaded(full_path):
+                shown = self._existing_audio_name(full_path) or rel_path
+                print(f"[{index}/{total}] ⏭️ Пропустил бы (уже существует): {shown}")
+                return DownloadResult(
+                    STATUS_SKIPPED, track=track, path=full_path, message="Файл уже существует"
+                )
+
+        print(f"[{index}/{total}] ⬇️ Скачал бы: {rel_path}")
+        return DownloadResult(STATUS_PLAN, track=track, message="План скачивания")
 
     # ------------------------------------------------------------- collections
 
@@ -900,6 +1181,74 @@ class TrackDownloader:
                 return False
         return True
 
+    # ------------------------------------------------------------- m3u8
+
+    def write_source_m3u(self, name_hint: str = "") -> Path | None:
+        """
+        --write-m3u: плейлист последнего download_tracks в формате UTF-8 .m3u8.
+
+        Правила (ТЗ v0.0.4, пункт 4):
+        - строки '#EXTM3U' + пары '#EXTINF:<сек>,<артисты> - <название>' /
+          относительный путь с прямыми слэшами '/';
+        - порядок треков — исходный порядок источника; в список входят и
+          скачанные, и пропущенные по --skip-existing (если файл реально
+          найден в целевой папке); недоступные и упавшие пропускаются;
+        - расположение: если все файлы в одном подкаталоге --dir — .m3u8 там,
+          иначе — в --dir; имя санитайзится через sanitize_filename;
+        - если на диске 0 треков источника — файл не создаётся (возврат None).
+
+        Returns:
+            Путь к созданному .m3u8 либо None (нечего писать).
+        """
+        output_root = Path(self.config.output_dir)
+        entries: list[tuple[str, int, Path, str]] = []  # (rel_posix, сек, путь, подпись)
+        for result in self.last_results:
+            if result.status not in (STATUS_DOWNLOADED, STATUS_SKIPPED):
+                continue
+            path = result.path
+            if path is None:
+                continue
+            if not path.exists():
+                # пропуск по архиву/плану без файла: ищем реальный файл рядом
+                actual = self._existing_audio_name(path)
+                if actual is None:
+                    continue
+                path = path.parent / actual
+            track = result.track
+            duration_ms = _track_field(track, "duration_ms") or 0
+            duration_sec = int(duration_ms) // 1000 if duration_ms else -1
+            label = f"{_artists_string(track)} - {_title_string(track)}"
+            entries.append((self._m3u_relpath(path, output_root), duration_sec, path, label))
+
+        if not entries:
+            return None
+
+        parents = {path.parent for _rel, _dur, path, _label in entries}
+        m3u_dir = parents.pop() if len(parents) == 1 else output_root
+
+        name = sanitize_filename(name_hint or "playlist").strip() or "playlist"
+        m3u_path = m3u_dir / f"{name}.m3u8"
+
+        lines = ["#EXTM3U"]
+        for rel_posix, duration_sec, _path, label in entries:
+            lines.append(f"#EXTINF:{duration_sec},{label}")
+            lines.append(rel_posix)
+        try:
+            ensure_directory(m3u_path.parent)
+            m3u_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except OSError as e:
+            logger.warning(f"Не удалось записать плейлист {m3u_path}: {e}")
+            return None
+        return m3u_path
+
+    @staticmethod
+    def _m3u_relpath(path: Path, output_root: Path) -> str:
+        """Относительный путь для .m3u8 с прямыми слэшами (кроссплатформенно)."""
+        try:
+            return path.relative_to(output_root).as_posix()
+        except ValueError:
+            return path.name
+
     # ------------------------------------------------------------- reports
 
     def mark_unavailable(self, tracks: Iterable[Any]) -> list[Any]:
@@ -964,6 +1313,19 @@ def build_track_numbers(album: Any) -> dict[str, int]:
                 numbers[str(track_id)] = offset + position
         offset += len(tracks)
     return numbers
+
+
+def _is_missing_crypto(error: BaseException) -> bool:
+    """Ошибка ли это отсутствия пакета cryptography (encraw-расшифровка)."""
+    if isinstance(error, ImportError):
+        return True
+    return "cryptography" in str(error).lower()
+
+
+def _first_album(track: Any) -> Any:
+    """Первый альбом трека (или None); учитывает встроенный .track у TrackShort."""
+    albums = _track_field(track, "albums") or []
+    return albums[0] if albums else None
 
 
 def _track_field(track: Any, name: str, default: Any = None) -> Any:
@@ -1075,13 +1437,50 @@ def probe_bitrate(file: Path) -> int:
     return int(bitrate // 1000)
 
 
-def recheck_bitrates(output_dir: str, threshold: int = 192) -> dict[int, list[Path]]:
+def snap_bitrate(
+    kbps: int,
+    grid: tuple[int, ...] = LOSSY_BITRATE_GRID,
+    tolerance: float = BITRATE_SNAP_TOLERANCE,
+) -> int:
+    """
+    Приводит lossy-битрейт к ближайшему узлу стандартной сетки.
+
+    AAC-потоки Яндекса отдаются с «шумом» в последних разрядах (64/65/66 —
+    один и тот же ~64 kbps), из-за чего отчёт --recheck пестрит близкими
+    строками. Значение схлопывается в ближайший узел сетки, только если
+    отклонение не больше tolerance (доля, по умолчанию 12%): 65/66 → 64,
+    195 → 192, но 11 остаётся 11 (до 32 слишком далеко).
+
+    Args:
+        kbps: фактический битрейт в кбит/с
+        grid: стандартная сетка битрейтов
+        tolerance: допустимое относительное отклонение от узла сетки
+
+    Returns:
+        Округлённое значение либо исходное, если рядом сетки нет.
+    """
+    if kbps <= 0:
+        return kbps
+    best = min(grid, key=lambda node: abs(kbps - node))
+    return best if abs(kbps - best) <= best * tolerance else kbps
+
+
+def recheck_bitrates(
+    output_dir: str, threshold: int = 192, raw: bool = False
+) -> dict[int, list[Path]]:
     """
     --recheck: проверяет реальные битрейты скачанных аудиофайлов (mutagen).
+
+    По умолчанию lossy-битрейты приводятся к стандартной сетке
+    (LOSSY_BITRATE_GRID, допуск ±12%): AAC 64/65/66 схлопываются в ~64,
+    192/195 — в ~192. Lossless-файлы (.flac) к lossy-сетке не прижимаются:
+    их битрейт попадает в отчёт как есть. --raw-bitrates (raw=True) возвращает
+    точные неокруглённые значения mutagen.
 
     Args:
         output_dir: каталог с файлами
         threshold: минимальный «полноценный» битрейт для отбора (не влияет на учёт)
+        raw: не округлять битрейты (флаг --raw-bitrates)
 
     Returns:
         {битрейт_кбит_с: [пути]} — сгруппированные по фактическому битрейту файлы;
@@ -1097,6 +1496,8 @@ def recheck_bitrates(output_dir: str, threshold: int = 192) -> dict[int, list[Pa
         except Exception as e:  # noqa: BLE001 — повреждённый файл попадает в группу «ошибка чтения»
             logger.warning(f"recheck: не удалось прочитать {file}: {e}")
             kbps = -1
+        if not raw and kbps > 0 and file.suffix.lower() != ".flac":
+            kbps = snap_bitrate(kbps)
         groups.setdefault(kbps, []).append(file)
     return groups
 
