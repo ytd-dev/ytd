@@ -86,6 +86,7 @@ class AppConfig:
     album_id: int | None = None
     playlist_id: str | None = None
     artist_id: int | None = None
+    batch_file: str | None = None  # --batch-file FILE: список ссылок по строке на ссылку
 
     # --- Аутентификация ---
     token: str | None = None
@@ -114,6 +115,8 @@ class AppConfig:
     recheck: bool = False  # проверить реальные битрейты скачанных MP3 (mutagen)
     raw_bitrates: bool = False  # --recheck без округления к стандартной сетке битрейтов
     dry_run: bool = False  # предпросмотр плана путей без скачивания и записи файлов
+    download_archive: str | None = None  # --download-archive FILE: ID скачанных треков
+    write_m3u: bool = False  # --write-m3u: плейлист .m3u8 рядом со скачанными треками
 
     # --- Метаданные ---
     embed_cover: bool = True  # встраивать обложку в файл (--no-embed-cover выключает)

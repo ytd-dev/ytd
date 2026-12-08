@@ -15,6 +15,7 @@ import yandex_music.exceptions
 from yandex_music import Client, FileDownloadInfo, Track
 
 from ymd.config import AppConfig
+from ymd.core.archive import DownloadArchive
 from ymd.core.converter import AudioConverter
 from ymd.core.quality import (
     NATIVE_EXTENSIONS,
@@ -29,6 +30,7 @@ from ymd.filesystem.paths import (
     SourceType,
     ensure_directory,
     get_unique_filename,
+    sanitize_filename,
     select_default_pattern,
 )
 from ymd.metadata.covers import CoverData, CoverDownloader
@@ -165,6 +167,12 @@ class TrackDownloader:
         # cli/main.py из ResolvedSource.playlist_title (см. api/resolver.py).
         # Вне плейлистов пусто — {playlist} раскрывается в пустую строку.
         self.playlist_title: str = ""
+        # Архив скачанных треков (--download-archive FILE) либо None.
+        self.archive: DownloadArchive | None = (
+            DownloadArchive(config.download_archive) if config.download_archive else None
+        )
+        # Результаты последнего download_tracks (для --write-m3u).
+        self.last_results: list[DownloadResult] = []
 
     # ------------------------------------------------------------- file info
 
@@ -448,6 +456,15 @@ class TrackDownloader:
         if track is None:
             return DownloadResult(STATUS_ERROR, message="Трек отсутствует (None)")
 
+        # 0. Архив (--download-archive): до раскрытия TrackShort, до проверки
+        # доступности, до tracks_file_info и файловой системы — уже скачанные
+        # треки стоят ноль сетевых запросов.
+        if self.archive is not None and self.archive.contains(track):
+            print(f"[{index}/{total}] ⏭️ Пропущено (в архиве): {_display_title(track)}")
+            return DownloadResult(
+                STATUS_SKIPPED, track=track, message="Трек уже в архиве (--download-archive)"
+            )
+
         full: Track = track
 
         # Треки из плейлистов могут быть TrackShort (без title/artists):
@@ -660,6 +677,9 @@ class TrackDownloader:
             print(f"  ⚠️ Теги не записаны: {e}")
 
         self._register_downloaded(final_path)
+        if self.archive is not None:
+            # Дописываем в архив только после успешного сохранения файла
+            self.archive.add(full, comment=_display_title(full))
         return DownloadResult(STATUS_DOWNLOADED, track=full, path=final_path)
 
     def download_tracks(
@@ -688,9 +708,11 @@ class TrackDownloader:
         self.prepare_track_numbers(tracks)
         total = len(tracks)
         stats = DownloadStats()
+        self.last_results = []
 
         for i, track in enumerate(tracks, start=1):
             result = self.download_track(track, index=i, total=total)
+            self.last_results.append(result)
             stats.add(result)
             if result.status == STATUS_ERROR:
                 print(f"  ❌ {result.message}")
@@ -874,6 +896,13 @@ class TrackDownloader:
         track_info = self._build_track_info(track, None, track_number=number)
         rel_path = self.namer.format_filename(track_info, self.path_pattern, extension="")
         rel_path = self._reserve_path(rel_path, track_id)
+
+        # Архив в --dry-run только читается: файл не создаётся и не изменяется.
+        if self.archive is not None and self.archive.contains(track):
+            print(f"[{index}/{total}] ⏭️ Пропустил бы (уже в архиве): {title_line}")
+            return DownloadResult(
+                STATUS_SKIPPED, track=track, message="Трек уже в архиве (--download-archive)"
+            )
 
         if self.config.skip_existing:
             full_path = Path(self.config.output_dir) / rel_path
@@ -1066,6 +1095,74 @@ class TrackDownloader:
                 logger.debug(f"Пропуск сборника {album.id} (первый артист не {artist_id})")
                 return False
         return True
+
+    # ------------------------------------------------------------- m3u8
+
+    def write_source_m3u(self, name_hint: str = "") -> Path | None:
+        """
+        --write-m3u: плейлист последнего download_tracks в формате UTF-8 .m3u8.
+
+        Правила (ТЗ v0.0.4, пункт 4):
+        - строки '#EXTM3U' + пары '#EXTINF:<сек>,<артисты> - <название>' /
+          относительный путь с прямыми слэшами '/';
+        - порядок треков — исходный порядок источника; в список входят и
+          скачанные, и пропущенные по --skip-existing (если файл реально
+          найден в целевой папке); недоступные и упавшие пропускаются;
+        - расположение: если все файлы в одном подкаталоге --dir — .m3u8 там,
+          иначе — в --dir; имя санитайзится через sanitize_filename;
+        - если на диске 0 треков источника — файл не создаётся (возврат None).
+
+        Returns:
+            Путь к созданному .m3u8 либо None (нечего писать).
+        """
+        output_root = Path(self.config.output_dir)
+        entries: list[tuple[str, int, Path, str]] = []  # (rel_posix, сек, путь, подпись)
+        for result in self.last_results:
+            if result.status not in (STATUS_DOWNLOADED, STATUS_SKIPPED):
+                continue
+            path = result.path
+            if path is None:
+                continue
+            if not path.exists():
+                # пропуск по архиву/плану без файла: ищем реальный файл рядом
+                actual = self._existing_audio_name(path)
+                if actual is None:
+                    continue
+                path = path.parent / actual
+            track = result.track
+            duration_ms = _track_field(track, "duration_ms") or 0
+            duration_sec = int(duration_ms) // 1000 if duration_ms else -1
+            label = f"{_artists_string(track)} - {_title_string(track)}"
+            entries.append((self._m3u_relpath(path, output_root), duration_sec, path, label))
+
+        if not entries:
+            return None
+
+        parents = {path.parent for _rel, _dur, path, _label in entries}
+        m3u_dir = parents.pop() if len(parents) == 1 else output_root
+
+        name = sanitize_filename(name_hint or "playlist").strip() or "playlist"
+        m3u_path = m3u_dir / f"{name}.m3u8"
+
+        lines = ["#EXTM3U"]
+        for rel_posix, duration_sec, _path, label in entries:
+            lines.append(f"#EXTINF:{duration_sec},{label}")
+            lines.append(rel_posix)
+        try:
+            ensure_directory(m3u_path.parent)
+            m3u_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except OSError as e:
+            logger.warning(f"Не удалось записать плейлист {m3u_path}: {e}")
+            return None
+        return m3u_path
+
+    @staticmethod
+    def _m3u_relpath(path: Path, output_root: Path) -> str:
+        """Относительный путь для .m3u8 с прямыми слэшами (кроссплатформенно)."""
+        try:
+            return path.relative_to(output_root).as_posix()
+        except ValueError:
+            return path.name
 
     # ------------------------------------------------------------- reports
 
