@@ -770,12 +770,12 @@ def test_main_recheck_after_download(
 
 
 def test_version_constant_matches_pyproject() -> None:
-    """Версия в пакете и в pyproject.toml обязана совпадать (релиз 0.0.3)."""
+    """Версия в пакете и в pyproject.toml обязана совпадать (релиз 0.0.4)."""
     root = Path(__file__).resolve().parent.parent
     match = re.search(r'^version = "([^"]+)"', (root / "pyproject.toml").read_text("utf-8"), re.M)
 
     assert match is not None
-    assert match.group(1) == __version__ == "0.0.3"
+    assert match.group(1) == __version__ == "0.0.4"
 
 
 def test_help_starts_with_version_banner() -> None:
