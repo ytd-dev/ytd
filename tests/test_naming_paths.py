@@ -30,6 +30,18 @@ from ymd.filesystem.paths import (
 # --------------------------------------------------------------------------- #
 
 
+def assert_same_rel_path(actual: str, expected: str) -> None:
+    """
+    Сравнивает относительный путь независимо от разделителя платформы.
+
+    FileNamer.format_filename возвращает str(Path(*parts)): на Windows части
+    склеиваются через os.sep ('\\'), а в ожидаемых значениях записан '/' из
+    шаблона. Равенство Path(...) сравнивает те же компоненты на любой ОС
+    (WindowsPath игнорирует разницу '/' и '\\').
+    """
+    assert Path(actual) == Path(expected)
+
+
 def track_info(**overrides: Any) -> dict[str, Any]:
     """Словарь в формате _build_track_info() (core/downloader.py)."""
     info: dict[str, Any] = {
@@ -287,15 +299,14 @@ def test_default_patterns_render(source_type: SourceType, expected: str) -> None
     rendered = FileNamer().format_filename(
         track_info(), select_default_pattern(source_type), ".mp3"
     )
-    assert rendered == expected
+    assert_same_rel_path(rendered, expected)
 
 
 def test_playlist_pattern_uses_playlist_title() -> None:
     namer = FileNamer()
     pattern = select_default_pattern(SourceType.PLAYLIST)
-    assert namer.format_filename(track_info(playlist="Мне нравится"), pattern, ".flac") == (
-        "Мне нравится/The Smiths - Sapphire.flac"
-    )
+    rendered = namer.format_filename(track_info(playlist="Мне нравится"), pattern, ".flac")
+    assert_same_rel_path(rendered, "Мне нравится/The Smiths - Sapphire.flac")
 
 
 def test_playlist_pattern_without_title_drops_segment() -> None:
@@ -346,8 +357,9 @@ def test_missing_values_use_defaults() -> None:
         bitrate=None,
     )
     namer = FileNamer()
-    assert namer.format_filename(info, "{id}/{title}/{album}/{artist}/{album_artist}", ".mp3") == (
-        "unknown/Unknown Title/Unknown Album/Unknown Artist/Unknown Artist.mp3"
+    rendered = namer.format_filename(info, "{id}/{title}/{album}/{artist}/{album_artist}", ".mp3")
+    assert_same_rel_path(
+        rendered, "unknown/Unknown Title/Unknown Album/Unknown Artist/Unknown Artist.mp3"
     )
     # пустые числовые плейсхолдеры не оставляют пустых сегментов
     assert namer.format_filename(info, "{track_number} - {title}", ".mp3") == "- Unknown Title.mp3"
@@ -369,7 +381,7 @@ def test_multidisc_numbering_is_independent() -> None:
     rendered = FileNamer().format_filename(
         info, "{disc_number}/{track_number_padded} {real_track_number_padded} - {title}", ".mp3"
     )
-    assert rendered == "3/27 05 - Sapphire.mp3"
+    assert_same_rel_path(rendered, "3/27 05 - Sapphire.mp3")
 
 
 def test_non_numeric_track_number_raises_path_error() -> None:
@@ -429,7 +441,7 @@ def test_safe_mode_replaces_windows_forbidden_chars() -> None:
     namer = FileNamer()
     info = track_info(title='A:B <C> "D"? E|F', artists=["X/Y"])
     rendered = namer.format_filename(info, "{artists}/{title}", ".mp3")
-    assert rendered == "X_Y/A_B _C_ _D__ E_F.mp3"
+    assert_same_rel_path(rendered, "X_Y/A_B _C_ _D__ E_F.mp3")
 
 
 def test_safe_mode_keeps_dots_inside_name() -> None:
@@ -449,7 +461,7 @@ def test_slash_inside_value_does_not_create_subdir() -> None:
     rendered = FileNamer().format_filename(
         track_info(title="Ирано-иракская война / Уроки истории"), "{artists}/{title}", ".mp3"
     )
-    assert rendered == "The Smiths/Ирано-иракская война _ Уроки истории.mp3"
+    assert_same_rel_path(rendered, "The Smiths/Ирано-иракская война _ Уроки истории.mp3")
 
 
 def test_backslash_inside_value_is_neutralized() -> None:
@@ -460,7 +472,7 @@ def test_backslash_inside_value_is_neutralized() -> None:
 def test_dotdot_is_stripped_from_components() -> None:
     """'..' вырезается из компонента: обход каталога невозможен (naming.py:119)."""
     rendered = FileNamer().format_filename(track_info(title="../.."), "{artists}/{title}", ".mp3")
-    assert rendered == "The Smiths/_.mp3"
+    assert_same_rel_path(rendered, "The Smiths/_.mp3")
     assert ".." not in Path(rendered).parts
 
 
@@ -471,7 +483,7 @@ def test_control_characters_are_removed() -> None:
 
 def test_pattern_with_backslash_separator_is_normalized() -> None:
     rendered = FileNamer().format_filename(track_info(), "{artists}\\\\{title}", ".mp3")
-    assert rendered == "The Smiths/Sapphire.mp3"
+    assert_same_rel_path(rendered, "The Smiths/Sapphire.mp3")
 
 
 # --------------------------------------------------------------------------- #
@@ -483,20 +495,20 @@ def test_unsafe_mode_keeps_special_chars() -> None:
     namer = FileNamer(unsafe_path=True)
     info = track_info(title="Rock 'n' Roll (2020) #1 & Co.", artists=["A", "B"])
     rendered = namer.format_filename(info, "{artists}/{title}", ".flac")
-    assert rendered == "A, B/Rock 'n' Roll (2020) #1 & Co.flac"
+    assert_same_rel_path(rendered, "A, B/Rock 'n' Roll (2020) #1 & Co.flac")
 
 
 def test_unsafe_mode_still_blocks_traversal() -> None:
     namer = FileNamer(unsafe_path=True)
     rendered = namer.format_filename(track_info(title="../../secret"), "{artists}/{title}", ".mp3")
-    assert rendered == "The Smiths/__secret.mp3"
+    assert_same_rel_path(rendered, "The Smiths/__secret.mp3")
     assert ".." not in Path(rendered).parts
 
 
 def test_unsafe_mode_replaces_physical_slashes_and_windows_chars() -> None:
     namer = FileNamer(unsafe_path=True)
     info = track_info(title="a\\b", artists=["x"])
-    assert namer.format_filename(info, "{artists}/{title}", ".mp3") == "x/a_b.mp3"
+    assert_same_rel_path(namer.format_filename(info, "{artists}/{title}", ".mp3"), "x/a_b.mp3")
     info2 = track_info(title="a<b>c|d?e")
     assert namer.format_filename(info2, "{title}", ".mp3") == "a_b_c_d_e.mp3"
 

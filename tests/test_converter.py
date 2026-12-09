@@ -112,8 +112,18 @@ def plan_native(ext: str = ".m4a") -> ConversionPlan:
 
 
 @pytest.fixture
-def converter() -> AudioConverter:
-    return AudioConverter(ffmpeg_path="/usr/bin/ffmpeg")
+def converter(tmp_path: Path) -> AudioConverter:
+    """
+    Конвертер с заведомо известным путём к ffmpeg.
+
+    '/usr/bin/ffmpeg' существует только на POSIX, а _resolve_binary требует,
+    чтобы явный путь указывал на реально существующий файл, — создаём пустышку
+    в tmp_path (сам процесс мокается FakeFFmpeg; chmod на Windows — no-op).
+    """
+    binary = tmp_path / "ffmpeg"
+    binary.write_bytes(b"")
+    binary.chmod(0o755)
+    return AudioConverter(ffmpeg_path=str(binary))
 
 
 # --------------------------------------------------------------------------- #
@@ -292,7 +302,7 @@ def test_transcode_arguments(tmp_path: Path, converter: AudioConverter, ffmpeg: 
 
     assert result == tmp_path / "track.mp3"
     args = ffmpeg.last_args
-    assert args[0] == "/usr/bin/ffmpeg"
+    assert args[0] == str(converter.ffmpeg_path)
     assert args[1] == "-n"
     assert args[2:4] == ["-i", str(src)]
     assert "-vn" in args

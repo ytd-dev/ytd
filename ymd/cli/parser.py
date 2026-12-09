@@ -90,6 +90,24 @@ class YmdHelpFormatter(argparse.RawDescriptionHelpFormatter):
             width=width,
         )
 
+    def _format_action_invocation(self, action: argparse.Action) -> str:
+        """Формат вызова опции одинаковый на Python 3.10–3.14.
+
+        В Python 3.10–3.12 argparse дописывает metavar/choices к КАЖДОЙ опции
+        пары, из-за чего справка выглядит как
+        «-q {0,1,2,192,256,320}, --quality {0,1,2,192,256,320}» и длинная
+        строка ломает выравнивание правой колонки. С Python 3.13 metavar
+        печатается один раз: «-q, --quality {0,1,2,192,256,320}». Фиксируем
+        новый формат, чтобы -h был идентичен на всех поддерживаемых версиях.
+        """
+        if not action.option_strings:
+            return super()._format_action_invocation(action)
+        invocation = ", ".join(action.option_strings)
+        if action.nargs == 0:
+            return invocation
+        default = self._get_default_metavar_for_optional(action)
+        return f"{invocation} {self._format_args(action, default)}"
+
 
 def _positive_int(value: str) -> int:
     try:

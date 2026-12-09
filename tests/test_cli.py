@@ -834,6 +834,26 @@ def test_long_options_keep_help_on_the_same_line(flag: str) -> None:
     assert len(line.split()) > len(flag.split())
 
 
+def test_quality_metavar_not_duplicated_in_help() -> None:
+    """Метавар/choices не дублируется у каждой опции пары (Py 3.10–3.12 vs 3.13+).
+
+    Python 3.10–3.12 отрисовывает вызов как
+    «-q {0,1,2,192,256,320}, --quality {0,1,2,192,256,320}» (metavar у каждой
+    опции), Python 3.13+ — «-q, --quality {0,1,2,192,256,320}» один раз.
+    YmdHelpFormatter._format_action_invocation фиксирует новый формат на всех
+    версиях: метавар встречается в справке ровно дважды — в строке usage и в
+    строке опции (при дублировании было бы три).
+    """
+    help_text = create_parser().format_help()
+
+    option_line = next(raw for raw in help_text.splitlines() if raw.strip().startswith("-q,"))
+    assert option_line.strip().startswith("-q, --quality {0,1,2,192,256,320}")
+    # описание остаётся в той же строке, что и ключи
+    assert len(option_line.split()) > 3
+    # usage (1) + строка опции (1); старый формат дал бы 3
+    assert help_text.count("{0,1,2,192,256,320}") == 2
+
+
 def test_help_ends_with_examples() -> None:
     epilog = create_parser().format_help().split("examples:")[-1]
     commands = [raw.strip() for raw in epilog.splitlines() if raw.strip().startswith("ymd ")]
