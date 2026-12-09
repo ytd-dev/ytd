@@ -456,8 +456,10 @@ def _save_token_to_user_env(token_str: str) -> None:
             # Для УЖЕ существующего файла mode у os.open не применяется: права
             # 0600 выставляем fchmod'ом ДО записи, чтобы токен не лёг на мгновение
             # в файл со старыми (например 0644) правами.
-            with contextlib.suppress(AttributeError, OSError):
-                os.fchmod(fd, 0o600)
+            fchmod = getattr(os, "fchmod", None)
+            if fchmod is not None:
+                with contextlib.suppress(OSError):
+                    fchmod(fd, 0o600)
             os.write(fd, data)
         finally:
             os.close(fd)
