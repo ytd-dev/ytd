@@ -1,604 +1,582 @@
-# YMD — загрузчик треков из Яндекс Музыки
+# YMD - загрузчик треков из Яндекс Музыки
 
-**Версия 0.0.4.** Модульный консольный загрузчик: скачивает **треки, альбомы, дискографии артистов и плейлисты** с `music.yandex.ru` через [неофициальный API](https://github.com/MarshalX/yandex-music-api) (никакого парсинга HTML и «серых» эндпоинтов), для `-q 192/256/320` всегда отдаёт **строго MP3** (при наличии FLAC перекодирует lossless в MP3 запрошенного битрейта, lossy-источник не апскейлится выше API), `-q 2` сохраняет FLAC или обязательный MP3 (никакого сырого `.m4a`), конвертирует при необходимости (FFmpeg), пишет теги (ID3v2.4 / v2.3, MP4-атомы, Vorbis), встраивает обложку и тексты песен, сохраняет списки и отчёты.
+![Version](https://img.shields.io/badge/version-0.0.4-blue)
+![Python](https://img.shields.io/badge/python-3.10%2B-green)
+![API](https://img.shields.io/badge/yandex--music-%3E%3D3.2.3-yellow)
+![CI](https://github.com/ytd-dev/ytd/actions/workflows/ci.yml/badge.svg)
 
-**В версии 0.0.4:** пакетный режим `--batch-file`, архив скачиваний `--download-archive`, конфиг по умолчанию `~/.ymd/config.ini`, плейлист `.m3u8` (`--write-m3u`), `--dry-run`, `--limit` / `--reverse`, `--clear-cache`, `--no-progress`, умный backoff на `429` (`Retry-After`) и автоматическое ограничение кэша обложек.
-
-> **Раскладка каталога корректная:** в корне лежат `pyproject.toml`, `README.md` и пакет `ymd/` (модули `api/`, `cli/`, `core/`, `filesystem/`, `metadata/`, `config.py` — внутри `ymd/`). Каталог устанавливается «как есть»: `pip install .` / `pipx install .` из этого каталога.
+Модульный консольный загрузчик треков, альбомов, дискографий артистов, подкастов и плейлистов с `music.yandex.ru` через [неофициальный API](https://github.com/MarshalX/yandex-music-api) (без парсинга HTML и "серых" эндпоинтов). Работает в один поток на Windows, Linux и macOS.
 
 ```bash
-ymd --url https://music.yandex.ru/album/34454581/track/134036245 --quality 2
+ymd --url "[https://music.yandex.ru/album/34454581/track/134036245](https://music.yandex.ru/album/34454581/track/134036245)" -q 2
 ```
 
-Ключевые свойства:
+**Ключевые возможности:**
 
-* **Честное расширение файла** определяет то, что реально вернул API (контейнер/кодек), а не ожидания пользователя. Нет AAC-потока (типично для подкастов и аудиокниг) — будет `.mp3`, и в логе прямо написано почему.
-* **Битрейт никогда не выше источника**: `-q 320` для трека с источником 256 кбит/с даст 256 (в логе: `API вернул: … заявленный битрейт=256`).
-* **Ошибки одного трека не роняют прогон**: недоступный или сбойный трек помечается, остальные скачиваются; итоговая статистика точна.
-* **Ссылка на трек** всегда попадает в теги (`WOAF` в MP3, `©cmt` в M4A, `comment` во FLAC).
-* **Безопасная запись в файловую систему**: чужие файлы не затираются, недокачанный файл не выдаётся за готовый (см. раздел 8).
+* **Честное качество без апскейла:** `-q 192/256/320` всегда отдают строгий MP3 (из FLAC при его наличии, либо не выше битрейта lossy-источника); `-q 2` сохраняет FLAC или обязательно конвертирует lossy-поток в MP3.
+* **Полные метаданные:** запись тегов ID3v2.4 / ID3v2.3 (MP3), MP4-атомов (M4A) и Vorbis (FLAC), встраивание или сохранение обложек, загрузка текстов (`TEXT` / `LRC`), ссылка на трек в тегах.
+* **Регулярная синхронизация коллекции:** архив скачанных треков (`--download-archive`), пакетная загрузка из файла (`--batch-file`), генерация `.m3u8` (`--write-m3u`), конфиг по умолчанию `~/.ymd/config.ini`, предпросмотр без скачивания (`--dry-run`).
+* **Надежность и безопасность ФС:** потоковая загрузка через временный `.part`, защита существующих файлов от перезаписи, пропуск уже скачанных без лишних запросов к API, умный backoff на `429`, HTTP Keep-Alive.
 
 ---
 
-## 1. Быстрый старт
+## Оглавление
 
-Четыре способа на выбор: **установка из GitHub** (публичный репозиторий `ytd-dev/ytd`, подробности в разделе 2.6), **pipx из этого каталога** (рекомендуется для локальной копии — отдельное окружение, команда `ymd` глобально), **pip + venv** (классика для рабочего проекта) и **запуск из исходников без установки**.
-
-```bash
-# 1) из GitHub — нужен git в PATH (подробно: раздел 2.6)
-pipx install "git+https://github.com/ytd-dev/ytd.git"
-
-# 2) pipx из этого каталога — один раз установили, команда ymd доступна из любой папки
-pipx install .
-
-# 3) pip в виртуальном окружении
-python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
-pip install .
-
-# 4) без установки — из этого каталога (здесь лежит каталог ymd/)
-python -m ymd --url https://music.yandex.ru/album/34454581/track/134036245 -q 2
-```
-
-Дальше — токен (раздел 3): проще всего один раз пройти интерактивный вход, токен сам сохранится в `~/.ymd/.env`.
+* [Быстрый старт](#быстрый-старт)
+* [Требования и установка](#требования-и-установка)
+  * [Требования](#требования)
+  * [Подробная установка в Windows из GitHub](#подробная-установка-в-windows-из-github)
+  * [Установка в Linux и macOS](#установка-в-linux-и-macos)
+  * [Установка FFmpeg](#установка-ffmpeg)
+  * [Запуск без установки](#запуск-без-установки)
+  * [Сборка в EXE для Windows](#сборка-в-exe-для-windows)
+* [Авторизация и конфигурация](#авторизация-и-конфигурация)
+  * [Токен Яндекс ID и .env](#токен-яндекс-id-и-env)
+  * [Конфиг по умолчанию config.ini](#конфиг-по-умолчанию-configini)
+* [Использование](#использование)
+  * [Источники и форматы ссылок](#источники-и-форматы-ссылок)
+  * [Качество звука](#качество-звука)
+  * [Пути сохранения и шаблоны](#пути-сохранения-и-шаблоны)
+  * [Поведение при записи файлов](#поведение-при-записи-файлов)
+  * [Метаданные: обложки, тексты, теги](#метаданные-обложки-тексты-теги)
+  * [Фильтрация, пакетная работа и режимы](#фильтрация-пакетная-работа-и-режимы)
+  * [Сеть, надежность и коды возврата](#сеть-надежность-и-коды-возврата)
+* [Примеры команд](#примеры-команд)
+* [Полная справка по ключам CLI](#полная-справка-по-ключам-cli)
+* [Структура проекта](#структура-проекта)
+* [Известные ограничения](#известные-ограничения)
+* [История изменений](#история-изменений)
+* [Отказ от ответственности](#отказ-от-ответственности)
 
 ---
 
-## 2. Установка
+## Быстрый старт
 
-### 2.1. Требования
+```bash
+# 1. Установка последней версии из GitHub через pipx (рекомендуется)
+pipx install "git+[https://github.com/ytd-dev/ytd.git](https://github.com/ytd-dev/ytd.git)"
 
-| Компонент | Нужно | Примечание |
+# 2. Или установка через pip в виртуальное окружение
+python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\Activate.ps1
+pip install "git+[https://github.com/ytd-dev/ytd.git](https://github.com/ytd-dev/ytd.git)"
+
+# 3. Проверка установки и первый запуск (токен запросится автоматически)
+ymd --version
+ymd --url "[https://music.yandex.ru/album/34454581/track/134036245](https://music.yandex.ru/album/34454581/track/134036245)" -q 2
+```
+
+При первом запуске без токена программа предложит пройти интерактивный вход (Device Flow) и сама сохранит токен в `~/.ymd/.env`.
+
+---
+
+## Требования и установка
+
+### Требования
+
+| Компонент | Требование | Примечание |
 |---|---|---|
-| Python | **3.10+** | проверялось на 3.12; кросс-платформенная приёмка пройдена в Windows и Ubuntu |
-| FFmpeg | в `PATH` (`ffmpeg`) | нужен, когда вызывается конвертация/ремукс: `--force-mp3`, фоллбэк AAC→MP3 и ремукс FLAC-потока в `.flac` при `-q 2`, транскодирование FLAC→MP3 и любого lossy-потока не в свой битрейт при `-q 192/256/320`. Без FFmpeg режимы `-q 0/1` работают как обычно, а в режимах, где нужна конвертация, скрипт предупреждает и оставляет файл в нативном формате/расширении (прогон не прерывается). Режим `--recheck` работает через `mutagen`, FFmpeg для него не нужен. Если FFmpeg не найден, а прогону он нужен (`-q 2`, `-q 192/256/320`, `--force-mp3`), предупреждение с командами установки печатается **сразу в шапке запуска**, до первой закачки, и больше не повторяется на каждом треке |
-| Зависимости Python | `yandex-music>=3.2.3`, `mutagen`, `requests` | ставятся автоматически; сторонних библиотек (в т.ч. для `.env`) не используется. `pysocks` для прокси `socks5://…` тоже ставится сам: он входит в `requests[socks]`, от которого зависит `yandex-music`, — отдельная установка и опциональный extra `[proxy]` больше не нужны |
-| git | только для установки из GitHub (раздел 2.6) | `pip`/`pipx` сами клонируют репозиторий через `git`; проверьте `git --version` |
-| Опционально | extra `[crypto]` | `cryptography` — нужен только для расшифровки потоков `encraw` (когда API отдаёт их вместо готового URL); во всех остальных случаях не требуется |
+| Python | **3.10+** | тестируется в CI на Python 3.10, 3.12 и 3.14 (Windows и Ubuntu) |
+| Зависимости Python | `yandex-music>=3.2.3`, `mutagen`, `requests` | устанавливаются автоматически; поддержка `socks5://` (`PySocks`) уже включена через `requests[socks]` |
+| FFmpeg | в `PATH` (`ffmpeg`) | нужен для конвертации и ремукса (`-q 2`, `-q 192/256/320`, `--force-mp3`). Без FFmpeg режимы `-q 0/1` и `--recheck` работают штатно, а при необходимости конвертации выводится предупреждение в шапке запуска и сохраняется нативный формат |
+| Git | в `PATH` (`git`) | требуется только для установки напрямую из GitHub |
+| Extra `[crypto]` | `cryptography>=41.0` (опционально) | нужен только для расшифровки потоков `encraw`, если API отдаст их вместо обычной ссылки |
 
-Локальные способы установки (разделы 2.3–2.5) ставятся **из корневого каталога проекта** — того, где лежат `pyproject.toml`, `README.md` и каталог `ymd/` (установка из GitHub, раздел 2.6, ставится напрямую из репозитория):
+### Подробная установка в Windows из GitHub
 
-```
-ytd/
-├── pyproject.toml     метаданные пакета: имя ymd, версия, зависимости, команда ymd
-├── README.md
-└── ymd/               сам код (см. раздел 4)
-    ├── api/  cli/  core/  filesystem/  metadata/
-    └── config.py  exceptions.py  __init__.py  __main__.py
-```
+Пошаговая инструкция для чистой системы Windows 10 / 11 (команды выполняются в **PowerShell**).
 
-Поэтому `pip install .` / `pipx install .` из корневого каталога работают без каких-либо подготовительных действий, и все команды установки ниже (`pipx install .`, `pip install .`, `python -m ymd`) выполняются из этого каталога как есть.
+#### Шаг 1. Установите Python, Git и FFmpeg
 
-### 2.2. Установка FFmpeg (Windows, Linux, macOS)
-
-FFmpeg нужен только когда задействуется конвертация или перепаковка потоков: флаг `--force-mp3` (AAC → MP3 64/192), фоллбэк AAC → MP3 и ремукс lossless FLAC-потока из контейнера MP4 в `.flac` при `-q 2`, а при `-q 192/256/320` — любое транскодирование в MP3 (FLAC → MP3 запрошенного битрейта, AAC → MP3, MP3 с другим битрейтом). FFmpeg **не обязателен** для обычного скачивания AAC (`-q 0/1`), сохранения нативного MP3 с битрейтом источника (когда он и так равен запрошенному или это фоллбэк `-q 2`) и режима проверки битрейтов `--recheck` (он работает через `mutagen`).
-
-**Windows.** Проверить наличие: `where ffmpeg`. Если не найден — один из способов:
+Быстрее всего поставить все три компонента через встроенный менеджер пакетов `winget`:
 
 ```powershell
-winget install Gyan.FFmpeg     # самый быстрый (перезапустить терминал после установки)
-scoop install ffmpeg           # альтернатива, если уже пользуетесь Scoop
+winget install Python.Python.3.12
+winget install Git.Git
+winget install Gyan.FFmpeg
 ```
 
-Вручную: скачайте архив `ffmpeg-release-essentials.zip` с [gyan.dev/ffmpeg/builds](https://www.gyan.dev/ffmpeg/builds/) (или сборки [BtbN](https://github.com/BtbN/FFmpeg-Builds/releases)), распакуйте, например, в `C:\ffmpeg` (чтобы получилось `C:\ffmpeg\bin\ffmpeg.exe`) и добавьте папку `bin` в `PATH` (`Win+R` → `sysdm.cpl` → «Дополнительно» → «Переменные среды…» → `Path` → «Создать» → `C:\ffmpeg\bin`). Перезапустите терминал и проверьте: `ffmpeg -version`.
+Если устанавливаете вручную без `winget`:
+* **Python:** скачайте с [python.org](https://www.python.org/downloads/windows/) и при установке обязательно поставьте галочку **Add python.exe to PATH**.
+* **Git:** скачайте с [git-scm.com](https://git-scm.com/download/win) (параметры по умолчанию).
+* **FFmpeg:** см. раздел [Установка FFmpeg](#установка-ffmpeg).
 
-**Linux (Ubuntu/Debian):**
+**После установки закройте и откройте PowerShell заново**, затем проверьте доступность утилит:
 
-```bash
-sudo apt update && sudo apt install -y ffmpeg
+```powershell
+python --version
+git --version
+ffmpeg -version
 ```
 
-**macOS:**
+#### Шаг 2. Установите YMD из GitHub
 
-```bash
-brew install ffmpeg
-```
+**Вариант A - через `pipx` (рекомендуется)**
 
-Проверка для всех систем: `ffmpeg -version`, а доступность в `PATH` — `where ffmpeg` (Windows) или `which ffmpeg` (Linux/macOS).
+`pipx` создает изолированное окружение и делает команду `ymd` доступной из любой папки.
 
-### 2.3. pipx (рекомендуемый способ)
-
-`pipx` держит каждый CLI-пакет в собственном виртуальном окружении и добавляет команду `ymd` в `PATH`, не трогая системный Python.
-
-```bash
-# ставим pipx один раз
+```powershell
 python -m pip install --user pipx
-python -m pipx ensurepath        # добавить PATH; после этого открыть терминал заново
-
-# установка из этого каталога (в нём лежит пакет ymd/)
-pipx install .
-# или из любого места, указав путь до каталога пакета (там, где лежит ymd/)
-pipx install C:\path\to\ytd
-# с поддержкой socks5-прокси (extra "proxy")
-pipx install '.[proxy]'
-
-# проверка и дальнейшая жизнь
-pipx list
-pipx runpip ymd show ymd         # сведения об установленном пакете
-pipx upgrade ymd                 # обновить после выхода новой версии
-pipx inject ymd pysocks          # добавить зависимость поверх установленной копии
-pipx uninstall ymd               # удалить
+python -m pipx ensurepath
 ```
 
-После установки команда называется **`ymd`**, а не `python -m ymd`:
+Перезапустите PowerShell и установите `ymd`:
 
-```bash
-ymd --url https://music.yandex.ru/artist/23762456 --list-only
-```
-
-> **Важно про раскладку каталогов.** Пакет должен называться `ymd`: в корне проекта (рядом с `pyproject.toml`) лежит каталог `ymd/` с `__init__.py`. В репозитории раскладка именно такая, поэтому `pip`/`pipx` собирают полный пакет. Если же вы распаковали архив, где код лежит в папке с другим именем (например плоским списком модулей без `ymd/`), `pip`/`pipx` соберут **пустой** пакет: установка «пройдёт успешно», но команды `ymd` не появится. Исправление — создать подкаталог `ymd/` и перенести в него модули (`New-Item -ItemType Directory ymd`, затем `Move-Item api, cli, core, filesystem, metadata, config.py, exceptions.py, __init__.py, __main__.py ymd\`); если код лежит в папке с другим именем, можно переименовать её в `ymd`.
->
-> **Проверка после установки:** `pip show -f ymd` — в списке файлов должны быть `ymd/__init__.py`, `ymd/cli/main.py` и т.д.; `ymd --version` должен напечатать `ymd 0.0.4`, а `ymd --help` — справку (Windows: `where ymd`, Linux/macOS: `which ymd`).
-
-### 2.4. pip + venv
-
-Виртуальное окружение — если не хотите ставить программу глобально или нуждаетесь в нескольких версиях Python.
-
-**Windows (PowerShell):**
 ```powershell
-cd C:\path\to\ytd            # каталог, где лежат pyproject.toml и ymd/
+# Актуальная версия из ветки main
+pipx install "git+[https://github.com/ytd-dev/ytd.git](https://github.com/ytd-dev/ytd.git)"
+
+# Или конкретный релиз по тегу
+pipx install "git+[https://github.com/ytd-dev/ytd.git@v0.0.4](https://github.com/ytd-dev/ytd.git@v0.0.4)"
+```
+
+Обновление и удаление при установке через `pipx`:
+
+```powershell
+pipx upgrade ymd                                                       # обновить до последней версии
+pipx install --force "git+[https://github.com/ytd-dev/ytd.git@v0.0.4](https://github.com/ytd-dev/ytd.git@v0.0.4)"   # переключиться на конкретный тег
+pipx uninstall ymd                                                     # удалить
+```
+
+**Вариант B - через `venv` и `pip`**
+
+Подходит, если не хотите ставить `pipx` и предпочитаете хранить программу в отдельной папке (например, `C:\ymd`).
+
+```powershell
+mkdir C:\ymd
+cd C:\ymd
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1        # если скрипты запрещены:
-                                    # Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+
+# Если PowerShell запрещает запуск скриптов активации, выполните:
+# Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\.venv\Scripts\Activate.ps1
+
 python -m pip install --upgrade pip
-python -m pip install .             # или: python -m pip install ".[proxy]"
-ymd --help
-deactivate                          # выйти из окружения
+python -m pip install "git+[https://github.com/ytd-dev/ytd.git](https://github.com/ytd-dev/ytd.git)"
 ```
 
-**Windows (cmd):**
-```bat
-cd C:\path\to\ytd
-python -m venv .venv
-.venv\Scripts\activate.bat
-python -m pip install -U pip
-python -m pip install .
+Для установки с опциональной поддержкой `encraw` (extra `[crypto]`):
+
+```powershell
+python -m pip install "ymd[crypto] @ git+[https://github.com/ytd-dev/ytd.git](https://github.com/ytd-dev/ytd.git)"
+```
+
+Обновление в `venv`:
+
+```powershell
+python -m pip install --upgrade "git+[https://github.com/ytd-dev/ytd.git](https://github.com/ytd-dev/ytd.git)"
+```
+
+#### Шаг 3. Проверьте установку
+
+```powershell
+where.exe ymd
+ymd --version
 ymd --help
 ```
 
-**Linux / macOS:**
+Команда `ymd --version` должна вывести `ymd 0.0.4`.
+
+### Установка в Linux и macOS
+
+**Через `pipx` (рекомендуется):**
+
 ```bash
-cd /path/to/ytd
+python3 -m pip install --user pipx
+python3 -m pipx ensurepath
+# Откройте новый терминал
+pipx install "git+[https://github.com/ytd-dev/ytd.git](https://github.com/ytd-dev/ytd.git)"
+```
+
+**Через `pip` в виртуальном окружении:**
+
+```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -U pip
-python -m pip install .          # или: python -m pip install '.[proxy]'
-ymd --help
+python -m pip install "git+[https://github.com/ytd-dev/ytd.git](https://github.com/ytd-dev/ytd.git)"
 ```
 
-Полезное:
+**Локальная установка из клонированного репозитория:**
 
 ```bash
-pip show ymd                     # где стоит и какая версия
-pip install --upgrade .          # обновить из обновлённой копии проекта
-pip install -e .                 # «режим разработчика»: правки в коде сразу видны команде ymd
-pip uninstall ymd                # удалить из окружения
+git clone [https://github.com/ytd-dev/ytd.git](https://github.com/ytd-dev/ytd.git)
+cd ytd
+pipx install .              # или: pip install . (внутри venv)
+pip install -e .            # режим разработки
 ```
 
-### 2.5. pip без venv
-
-Работает, но может конфликтовать с системными пакетами — предпочитайте pipx или venv.
-
-```bash
-python -m pip install --user .      # из этого каталога (в нём лежит пакет ymd/)
-```
-
-Каталог пользовательских скриптов должен быть в `PATH`:
-Windows — `%APPDATA%\Python\PythonXY\Scripts`, Linux/macOS — `~/.local/bin`.
-
-### 2.6. Установка из GitHub
-
-Публичный репозиторий проекта — **[github.com/ytd-dev/ytd](https://github.com/ytd-dev/ytd)**, ветка по умолчанию — `main`. Раскладка репозитория: в корне лежат `pyproject.toml`, `README.md` и пакет `ymd/`, поэтому указывать `#subdirectory=` не нужно — `pip` и `pipx` сами вызовут `git`, соберут пакет из корня и поставят зависимости. Из дополнительного требуется только `git` в `PATH` (проверка: `git --version`).
-
-```bash
-# pipx — пакет в отдельном виртуальном окружении, команда ymd в PATH
-pipx install "git+https://github.com/ytd-dev/ytd.git"
-
-# pip — в текущее (в идеале виртуальное) окружение
-python -m pip install "git+https://github.com/ytd-dev/ytd.git"
-
-# с опциональным модулем socks5-прокси (extra "proxy")
-python -m pip install "ymd[proxy] @ git+https://github.com/ytd-dev/ytd.git"
-```
-
-Варианты источника (синтаксис `git+…`, `@<тег>` и `@<ветка>` проверены на этом репозитории):
+**Варианты указания источника GitHub:**
 
 | Что ставим | Команда |
 |---|---|
-| актуальный `main` | `python -m pip install "git+https://github.com/ytd-dev/ytd.git"` |
-| тег выпуска | `python -m pip install "git+https://github.com/ytd-dev/ytd.git@v0.0.4"` |
-| ветка | `python -m pip install "git+https://github.com/ytd-dev/ytd.git@main"` |
-| конкретный коммит | `python -m pip install "git+https://github.com/ytd-dev/ytd.git@<sha>"` |
+| актуальная ветка `main` | `pip install "git+https://github.com/ytd-dev/ytd.git"` |
+| конкретный релиз (тег) | `pip install "git+https://github.com/ytd-dev/ytd.git@v0.0.4"` |
+| конкретный коммит | `pip install "git+https://github.com/ytd-dev/ytd.git@<sha>"` |
+| с опциональным `[crypto]` | `pip install "ymd[crypto] @ git+https://github.com/ytd-dev/ytd.git"` |
 
-> **Про версию.** После любой установки проверяем её командой `ymd --version` — должно быть `ymd 0.0.4`. Если напечаталась более старая версия, значит в `main` (или под этим тегом) на GitHub ещё лежит прошлый выпуск: теги репозитория — `git ls-remote --tags https://github.com/ytd-dev/ytd`, указатель ветки — `git ls-remote https://github.com/ytd-dev/ytd main`. Форма `…@v0.0.4` работает с того момента, как тег `v0.0.4` опубликован.
+### Установка FFmpeg
 
-Обновление установки из git:
+* **Windows:**
+  ```powershell
+  winget install Gyan.FFmpeg
+  # или через Scoop:
+  scoop install ffmpeg
+  ```
+  Вручную: скачайте `ffmpeg-release-essentials.zip` с [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) или [BtbN](https://github.com/BtbN/FFmpeg-Builds/releases), распакуйте в `C:\ffmpeg` (чтобы существовал путь `C:\ffmpeg\bin\ffmpeg.exe`) и добавьте `C:\ffmpeg\bin` в переменную среды `Path`.
+* **Linux (Ubuntu / Debian):**
+  ```bash
+  sudo apt update && sudo apt install -y ffmpeg
+  ```
+* **macOS:**
+  ```bash
+  brew install ffmpeg
+  ```
+
+### Запуск без установки
+
+Выполняется из корня репозитория (где лежит каталог `ymd/`):
 
 ```bash
-python -m pip install --upgrade "git+https://github.com/ytd-dev/ytd.git"   # pip заново клонирует ветку и переустанавливает пакет
-pipx upgrade ymd                                                          # pipx помнит, откуда был установлен пакет
-pipx install --force "git+https://github.com/ytd-dev/ytd.git@v0.0.4"       # если нужно перейти на другой тег/ветку
-```
-
-Удаление — обычная команда для способа установки: `python -m pip uninstall ymd` или `pipx uninstall ymd`.
-
-### 2.7. Запуск без установки
-
-Скачанный проект никуда ставить не обязательно — запускайте модуль из его корневого каталога:
-
-```bash
+python -m pip install "yandex-music>=3.2.3" mutagen requests
 python -m ymd --album-id 36526 -q 2
 ```
 
-Модуль ищется в текущем каталоге, поэтому запускать нужно из папки, где лежит каталог `ymd/`: просто выполняйте команду из корня репозитория. Имя каталога с кодом при этом должно называться именно `ymd`: если код лежит в папке с другим именем (например `ymd-source/`), переименуйте её в `ymd`, а затем добавьте в `PYTHONPATH` каталог, **содержащий** папку `ymd/`:
+Если запускаете из другой директории, укажите путь к каталогу, содержащему папку `ymd/`, в переменной `PYTHONPATH`:
 
-```bash
-# Windows cmd
-set PYTHONPATH=C:\path\to\parent && python -m ymd --album-id 36526 -q 2
+```powershell
+# Windows PowerShell
+$env:PYTHONPATH = "C:\path\to\ytd"; python -m ymd --album-id 36526 -q 2
 ```
+
 ```bash
 # Linux / macOS
-PYTHONPATH=/path/to/parent python3 -m ymd --album-id 36526 -q 2
+PYTHONPATH=/path/to/ytd python3 -m ymd --album-id 36526 -q 2
 ```
 
-Зависимости Python (`yandex-music`, `mutagen`, `requests`) при запуске без установки должны быть доступны в том интерпретаторе, которым вы запускаете: поставьте их вручную — `python -m pip install yandex-music mutagen requests`.
+### Сборка в EXE для Windows
+
+Если нужно запускать `ymd` на Windows без установленного Python, его можно собрать в автономный `.exe` с помощью **PyInstaller**. Сборку рекомендуется выполнять внутри чистого виртуального окружения, чтобы в файл не попали лишние пакеты.
+
+#### 1. Подготовьте окружение и исходники
+
+```powershell
+git clone [https://github.com/ytd-dev/ytd.git](https://github.com/ytd-dev/ytd.git)
+cd ytd
+python -m venv .venv-build
+.\.venv-build\Scripts\Activate.ps1
+
+python -m pip install --upgrade pip
+python -m pip install . pyinstaller
+# Если нужна поддержка расшифровки encraw:
+# python -m pip install ".[crypto]" pyinstaller
+```
+
+#### 2. Соберите исполняемый файл
+
+**Вариант 1 - один файл (`dist\ymd.exe`, удобно переносить):**
+
+```powershell
+pyinstaller --onefile --console --name ymd `
+  --collect-submodules ymd `
+  --collect-submodules yandex_music `
+  --collect-data certifi `
+  ymd/__main__.py
+```
+
+**Вариант 2 - папка с файлами (`dist\ymd\ymd.exe`, быстрее запускается и реже вызывает ложные срабатывания антивирусов):**
+
+```powershell
+pyinstaller --onedir --console --name ymd `
+  --collect-submodules ymd `
+  --collect-submodules yandex_music `
+  --collect-data certifi `
+  ymd/__main__.py
+```
+
+#### 3. Проверьте сборку и настройте FFmpeg
+
+```powershell
+.\dist\ymd.exe --version
+.\dist\ymd.exe --help
+```
+
+Нюансы работы с `ymd.exe`:
+* **FFmpeg:** `ffmpeg.exe` не включается в сборку по умолчанию. Чтобы работала конвертация и ремукс (`-q 2`, `-q 192/256/320`, `--force-mp3`), установите FFmpeg в `PATH` либо просто положите `ffmpeg.exe` рядом с `ymd.exe`.
+* **Настройки и токен:** `ymd.exe` использует те же пути, что и Python-версия (`%USERPROFILE%\.ymd\.env`, `%USERPROFILE%\.ymd\config.ini` и `./.env` в текущей папке запуска).
+* **Очистка после сборки:** временные каталоги `build\`, `.venv-build\` и файл `ymd.spec` можно удалить, оставив только `dist\ymd.exe`.
 
 ---
 
-## 3. Токен и `.env`
+## Авторизация и конфигурация
 
-Для доступа к API нужен OAuth-токен Яндекс ID (для `-q 2` и FLAC — аккаунт **с действующей подпиской**).
+### Токен Яндекс ID и .env
 
-### 3.1. Порядок поиска токена
+Для доступа к API требуется OAuth-токен Яндекс ID. Для `-q 2` и загрузки FLAC нужен аккаунт с активной подпиской.
 
-1. флаг **`--token` / `-t`**;
-2. переменная окружения **`YANDEX_MUSIC_TOKEN`**;
-3. **`YANDEX_MUSIC_TOKEN` из файла `.env`**: сначала `./.env` в текущем каталоге, затем **`~/.ymd/.env`**;
-4. если ничего не найдено — интерактивный **device flow**: скрипт покажет ссылку для подтверждения и код; в подсказке печатаются оба адреса — `https://ya.ru/device` и `https://oauth.yandex.ru/device`. Вы подтверждаете вход в браузере.
+**Порядок поиска токена:**
+1. Флаг `-t` / `--token`.
+2. Переменная окружения `YANDEX_MUSIC_TOKEN`.
+3. Файл `.env` в текущем рабочем каталоге (`./.env`), затем глобальный `~/.ymd/.env`.
+4. Интерактивный **Device Flow**: программа покажет код и адреса подтверждения (`https://ya.ru/device` и `https://oauth.yandex.ru/device`). После входа в браузере токен автоматически сохранится в `~/.ymd/.env`.
 
-**Полученный в device flow токен автоматически сохраняется в `~/.ymd/.env`** — повторные запуски авторизации не требуют. На POSIX-системах файлу ставятся права `0600`. На Windows `chmod` работает ограниченно (только флаг «только чтение»), поэтому файл наследует права своего каталога — обычно это профиль пользователя: полный доступ у владельца и администраторов. Если компьютер общий, доступ можно ограничить вручную, например: `icacls "%USERPROFILE%\.ymd\.env" /inheritance:r /grant:r "%USERNAME%:F"`.
-
-### 3.2. Файл `.env`
-
-Формат — обычные строки `KEY=value`; значения можно брать в кавычки, пустые строки и строки с `#` игнорируются. Никаких сторонних библиотек (`python-dotenv` и т.п.) не нужно.
+**Формат файла `.env`:**
 
 ```ini
-# ~/.ymd/.env  (или ./.env в текущем каталоге)
+# ~/.ymd/.env или ./.env
 YANDEX_MUSIC_TOKEN=0.yyy.xxxxx_xxxxxxxxxxxxxxxxxxxxxxxxxx
 ```
 
-Нюансы:
+Особенности:
+* Файл читается стандартной библиотекой (без `python-dotenv`), поддерживается UTF-8 с BOM (Блокнот и PowerShell 5.1). Программа всегда сохраняет файл без BOM.
+* На Linux/macOS файлу `~/.ymd/.env` выставляются права `0600`. На Windows права наследуются от профиля пользователя; на общем ПК доступ можно ограничить командой:
+  ```bat
+  icacls "%USERPROFILE%\.ymd\.env" /inheritance:r /grant:r "%USERNAME%:F"
+  ```
+* Токен никогда не попадает в вывод консоли, логи, отчеты и `--debug` traceback.
+* Если срок действия токена истек, удалите или обновите строку в `~/.ymd/.env` - при следующем запуске снова запустится Device Flow.
 
-* `.env` можно сохранять в UTF-8 **с BOM** (так его пишут Блокнот и PowerShell 5.1) — BOM игнорируется, строка токена распознаётся нормально. Сама программа всегда пишет файл без BOM.
-* `.env` читается **из текущего рабочего каталога**, поэтому при установке через `pipx` (запуск из любой папки) удобнее держать токен в глобальном `~/.ymd/.env`.
-* Локальный `./.env` важнее глобального `~/.ymd/.env`, а переменная окружения важнее обоих файлов — удобно, чтобы временно запускаться под другим аккаунтом.
-* `.gitignore` проекта содержит маски `.env` и `*.env` — токен не попадёт в репозиторий.
-* `~/.ymd/` — ещё и кэш обложек (`~/.ymd/covers`); удаление этой папки безопасно сбрасывает кэш.
-* Токен со временем истекает: при ошибке авторизации просто обновите строку в `~/.ymd/.env` или удалите её — при следующем запуске начнётся device flow.
+**Передача токена через переменную окружения:**
 
-### 3.3. Токен в переменных окружения
+```powershell
+# Windows PowerShell
+$env:YANDEX_MUSIC_TOKEN = "<ВАШ_ТОКЕН>"
+```
 
 ```bat
 :: Windows cmd
 set YANDEX_MUSIC_TOKEN=<ВАШ_ТОКЕН>
 ```
-```powershell
-# Windows PowerShell
-$env:YANDEX_MUSIC_TOKEN = "<ВАШ_ТОКЕН>"
-```
+
 ```bash
 # Linux / macOS
-export YANDEX_MUSIC_TOKEN=<ВАШ_ТОКЕН>
+export YANDEX_MUSIC_TOKEN="<ВАШ_ТОКЕН>"
 ```
 
-### 3.4. Конфиг по умолчанию `~/.ymd/config.ini`
+### Конфиг по умолчанию config.ini
 
-Большинство ключей CLI можно задать постоянно — в конфиге **`~/.ymd/config.ini`**
-(формат INI, секция `[ymd]`, имена ключей совпадают с флагами, дефисы или подчёркивания):
+Постоянные настройки можно вынести в **`~/.ymd/config.ini`** (формат INI, секция `[ymd]`, имена ключей совпадают с флагами CLI, допускаются дефисы и подчеркивания):
 
 ```ini
 [ymd]
-quality = 1
+quality = 320
 dir = D:/Music
 delay = 1
-path-pattern = {artists}/{album}/{title}
-no-progress = true
+skip-existing = true
+path-pattern = {artists}/{album}/{track_number_padded} - {title}
+write-m3u = true
+no-progress = false
 ```
 
-* **Приоритет: `CLI > ~/.ymd/config.ini > значения по умолчанию.** Всё, что передано в командной строке, побеждает конфиг; конфиг побеждает встроенные defaults.
-* Явный путь: `--config PATH`; полностью пропустить конфиг: `--no-config`.
-* Булевы ключи: `true` / `1` / `yes` / `on` и `false` / `0` / `no` / `off` (без учёта регистра).
-* Ключ **`token` запрещён**: токен в конфиге не хранится — при обнаружении печатается `WARNING` (без вывода самого значения) и ключ игнорируется. Токен — только в `~/.ymd/.env` (раздел 3).
-* Источники (`--url`, `--track-id` и т.п.) в конфиге не задаются — это ошибки запуска.
-* Неизвестный ключ — ошибка разбора (код `2`). Чтение конфига — только стандартная библиотека (`configparser`).
+* **Приоритет:** `флаги CLI > config.ini > значения по умолчанию`.
+* **Управление конфигом:** `--config PATH` задает явный файл конфига; `--no-config` полностью отключает чтение `~/.ymd/config.ini`.
+* **Булевы значения:** `true`/`1`/`yes`/`on` и `false`/`0`/`no`/`off` (без учета регистра).
+* **Ограничения:** ключ `token` в `config.ini` запрещен (выводится `WARNING`, значение игнорируется и не печатается; храните токен в `.env`). Источники (`url`, `album-id` и т.д.), а также `--limit` и `--reverse` в конфиге не задаются. Неизвестный ключ или невалидное значение завершают запуск с кодом `2`.
 
 ---
 
-## 4. Структура проекта
+## Использование
 
-```
-ymd/
-├── __main__.py          точка входа (python -m ymd)
-├── config.py            AppConfig (все настройки), константы, плейсхолдеры путей
-├── exceptions.py        классы ошибок (API / resolve / download / metadata / fs)
-├── api/
-│   ├── client.py        создание клиента, ретраи, прокси, device flow, сохранение токена в ~/.ymd/.env
-│   └── resolver.py      ссылка/ID → объект источника (lk.<uuid>, likes, UUID, старый формат)
-├── cli/
-│   ├── parser.py        парсер аргументов (все ключи — здесь) + чтение токена из .env
-│   └── main.py          оркестратор: разбор → клиент → источник → скачивание → отчёты
-├── core/
-│   ├── quality.py       матрица --quality: параметры запроса, выбор потока и план сохранения
-│   ├── downloader.py    скачивание в .part, нумерация, коллизии имён, отчёты, статистика
-│   └── converter.py     ffmpeg: конвертация в MP3, ремукс в FLAC (-y/-n, контейнер задан явно через -f)
-├── metadata/
-│   ├── tags.py          теги: ID3v2.4/v2.3 (MP3), MP4-атомы (M4A), Vorbis+Picture (FLAC)
-│   ├── covers.py        обложки: размеры, запасные размеры, кэш ~/.ymd/covers, определение MIME
-│   └── lyrics.py        тексты песен (TEXT / LRC)
-└── filesystem/
-    ├── naming.py        --path-pattern, плейсхолдеры, санитайзер имён
-    └── paths.py         безопасная запись, уникальное имя «файл (1).mp3», temp-файлы
-```
+### Источники и форматы ссылок
 
----
+Источник задается одним из взаимоисключающих флагов:
 
-## 5. Источник: что качаем
-
-Источник задаётся **только** взаимоисключающими флагами (позиционных аргументов нет):
-
-| Ключ | Значение |
+| Ключ | Назначение |
 |---|---|
-| `--url URL` | любая ссылка `music.yandex.ru` |
-| `--track-id ID` | ID трека (число) |
-| `--album-id ID` | ID альбома (число) |
-| `--artist-id ID` | ID артиста — вся дискография |
-| `--playlist-id ID` | `владелец/номер`, UUID, `lk.<uuid>` или `likes` («Мне нравится» текущего аккаунта) |
+| `--url URL` | любая поддерживаемая ссылка `music.yandex.ru` |
+| `--track-id ID` | ID трека (положительное целое) |
+| `--album-id ID` | ID альбома (положительное целое) |
+| `--artist-id ID` | ID артиста (вся дискография) |
+| `--playlist-id ID` | `владелец/номер`, UUID, `lk.<uuid>` или `likes` ("Мне нравится") |
+| `--batch-file FILE` | текстовый файл со списком ссылок (по одной на строку) |
 
-Поддерживаемые формы ссылок:
+**Поддерживаемые URL:**
 
+```text
+[https://music.yandex.ru/album/34454581](https://music.yandex.ru/album/34454581)                      альбом
+[https://music.yandex.ru/album/34454581/track/134036245](https://music.yandex.ru/album/34454581/track/134036245)      трек внутри альбома
+[https://music.yandex.ru/track/134036245](https://music.yandex.ru/track/134036245)                     трек
+[https://music.yandex.ru/artist/23762456](https://music.yandex.ru/artist/23762456)                     дискография артиста
+[https://music.yandex.ru/artist/23762456/tracks](https://music.yandex.ru/artist/23762456/tracks)              все треки артиста
+[https://music.yandex.ru/artist/23762456/podcasts](https://music.yandex.ru/artist/23762456/podcasts)            подкасты артиста
+[https://music.yandex.ru/playlists/](https://music.yandex.ru/playlists/)<uuid>                    публичный плейлист по UUID
+[https://music.yandex.ru/playlists/lk](https://music.yandex.ru/playlists/lk).<uuid>                 "Мне нравится" (любой открытый аккаунт)
+[https://music.yandex.ru/playlists/ar](https://music.yandex.ru/playlists/ar).<uuid>                 автоплейлист артиста
+[https://music.yandex.ru/users/](https://music.yandex.ru/users/)<login>/playlists/<kind>      старый числовой формат (0/1/2/3/1000+)
+[https://music.yandex.ru/users/](https://music.yandex.ru/users/)<login>/playlists/likes       "Мне нравится" (свой или чужой с фоллбэком)
 ```
-https://music.yandex.ru/album/34454581                      альбом
-https://music.yandex.ru/album/34454581/track/134036245      трек внутри альбома
-https://music.yandex.ru/track/134036245                     трек
-https://music.yandex.ru/artist/23762456                     артист (дискография)
-https://music.yandex.ru/artist/23762456/tracks              треки артиста
-https://music.yandex.ru/artist/23762456/podcasts            подкасты артиста
-https://music.yandex.ru/playlists/<uuid>                    плейлист по UUID (любой публичный)
-https://music.yandex.ru/playlists/lk.<uuid>                 «Мне нравится» — любой открытый аккаунт
-https://music.yandex.ru/playlists/ar.<uuid>                 автоплейлист артиста
-https://music.yandex.ru/users/<login>/playlists/<kind>      старый формат (число: 0/1/2/3/1000+)
-https://music.yandex.ru/users/<login>/playlists/likes       «Мне нравится»: только свой аккаунт
-```
 
-Пояснения:
+Нюансы работы со ссылками:
+* **Всегда берите ссылки с `?utm_...` в кавычки.** В `cmd`, PowerShell и `bash` неэкранированный символ `&` разбивает команду на части, из-за чего флаги после ссылки (например `-q 320`) не доходят до программы.
+* **Чужой `likes`:** для ссылки `users/<login>/playlists/likes` чужого аккаунта программа автоматически пробует старый маршрут `.../playlists/3`; если доступ закрыт, выводится понятная ошибка с подсказкой использовать `lk.<uuid>`.
+* **Подкасты артиста (`/artist/<id>/podcasts`):** собираются из релизов артиста с `meta_type == 'podcast'` с пагинацией.
+* **Свой `likes` и `.../playlists/3`:** у одного и того же аккаунта состав треков по этим маршрутам может незначительно отличаться на стороне API.
 
-* **Старый числовой формат работает** и для своих, и для чужих плейлистов, включая `…/playlists/3` = «Мне нравится» чужого пользователя (браузер такие ссылки переписывает на новые, а API-маршрут жив). Состав треков совпадает с новым форматом (`lk.<uuid>` / `<uuid>`), вплоть до порядка.
-* **`lk.<uuid>`** всегда берётся по своему UUID (`GET /playlist/<uuid>`): чужой `lk.…` отдаёт чужие лайки, приватный — понятную ошибку.
-* **Keyword `likes`** работает только для своего логина; для чужого — явная ошибка с подсказкой взять постоянный адрес `lk.<uuid>` (или старый адрес `…/playlists/3`). Подмены своими лайками нет.
-* У своего аккаунта `…/playlists/3` и keyword `likes` могут давать слегка разный состав — это расхождение на стороне Яндекса, оба маршрута корректны.
-* `?utm_…` и прочие query-хвосты ссылок игнорируются. Мёртвая ссылка: `rc=1` с текстом вида `Плейлист не найден: …`.
-* **Ссылку с `?utm_…` в cmd, PowerShell и bash берите в кавычки.** В cmd и bash символ `&` разделяет команды, поэтому команда вида
-  `ymd --url https://music.yandex.ru/playlists/lk.<uuid>?utm_source=web&utm_medium=copy_link -q 320`
-  распадается на две: `ymd` запускается **без `-q 320`** (то есть с качеством по умолчанию `-q 0` → AAC 64 → `.m4a`), а из хвоста `utm_medium=copy_link -q 320` оболочка ругается вида `"utm_medium" не является внутренней или внешней командой`. В PowerShell (5.1 и 7) неэкранированный `&` делает строку неразбираемой. Правильно — в кавычках:
-  `ymd --url "https://music.yandex.ru/playlists/lk.<uuid>?utm_source=web&utm_medium=copy_link" -q 320`
-  (или просто отрезать хвост после `?`). Проверить, что действительно дошло до программы, можно по строкам `Источник:` и `Качество:` в шапке запуска (раздел 6).
-* **`…/artist/<id>/podcasts`**: отдельного маршрута `/artists/<id>/podcasts` у API нет (он отвечает `404 not-found`), поэтому подкасты собираются из релизов артиста (`GET /artists/<id>/direct-albums`) с `meta_type == 'podcast'`, с пагинацией.
+### Качество звука
 
----
+Режим задается флагом `-q` / `--quality`:
 
-## 6. Качество: `--quality` (`-q`)
-
-| Значение | Что запрашивается | Что будет на диске |
+| Значение | Что запрашивается у API | Итоговый файл на диске |
 |---|---|---|
-| `0` (по умолчанию) | AAC 64 | `.m4a` без конвертации; у подкастов без AAC-потока — честный `.mp3`. FLAC не опрашивается |
-| `1` | AAC 192 | `.m4a` (фактический VBR ниже заявленных 192 — это норма кодека, а не потеря качества). FLAC не опрашивается |
-| `2` | максимум: сначала lossless | FLAC → `.flac` (ремукс из контейнера MP4); **если FLAC нет — обязательная конвертация в `.mp3`** с битрейтом источника (обычно 256), сырого `.m4a` не будет |
-| `192` / `256` / `320` | MP3 указанного битрейта **и FLAC** (запрос `lossless`) | строго `.mp3`: есть FLAC → lossless скачивается и перекодируется в MP3 **запрошенного** битрейта (CBR через FFmpeg); lossy-источник → MP3 битрейта `min(запрошенный, источник)` (апскейла нет) |
+| `0` (по умолчанию) | AAC 64 | `.m4a` без конвертации; для подкастов без AAC - честный `.mp3`. FLAC не опрашивается |
+| `1` | AAC 192 | `.m4a` без конвертации (фактический VBR ниже 192 - норма кодека). FLAC не опрашивается |
+| `2` | максимум (сначала lossless) | FLAC -> `.flac` (ремукс из MP4); если FLAC нет - обязательная конвертация в `.mp3` с битрейтом источника |
+| `192` / `256` / `320` | lossless (FLAC) и MP3 | строго `.mp3`: если есть FLAC - перекодируется в CBR запрошенного битрейта; для lossy - `min(запрошенный, источник)` без апскейла |
 
-* **Наличие FLAC проверяется в режимах `2`, `192`, `256`, `320`** — запрос `/get-file-info` идёт с `quality=lossless`. Если у трека есть lossless-поток, он и становится источником для MP3: `-q 320` для трека с FLAC даст ровно 320 kbps CBR, перекодированные из lossless.
-* **Если источником уже является MP3 нужного битрейта, конвертация пропускается** — файл сохраняется напрямую, без вызова FFmpeg.
-* `--force-mp3` — сконвертировать AAC в MP3 при `-q 0/1` (с FFmpeg: MP3 `64`/`192` kbps CBR соответственно; без FFmpeg — предупреждение, файл остаётся `.m4a`). Для `2/192/256/320` флаг **не нужен и не принимается** (код возврата 2) — эти режимы и так отдают `.mp3`/`.flac`.
-* `--compatibility-level 1` — режим максимальной совместимости: **никогда не запрашивать FLAC — ни при `-q 2`, ни при `-q 192/256/320`** (FLAC → MP3 в этих режимах отключается, работает правило `min(запрошенный, источник)`) **и** писать MP3 в тегах **ID3v2.3** вместо v2.4 (лучше читается старыми плеерами и авто). По умолчанию `0`.
-* Ошибка конвертации (в том числе отсутствующий FFmpeg) **не прерывает закачку** — файл сохраняется в исходном формате с предупреждением.
-* **Шапка запуска печатает фактическое качество**, с которым программа будет работать:
-  `Качество: -q 320 → MP3 320kbps CBR (FLAC проверяется; без FLAC — не выше источника)`.
-  Строка зависит и от `--force-mp3`, и от `--compatibility-level 1`. Если в ней видно не то, что набрано в командной строке, флаг до программы не дошёл — чаще всего из-за `&` в ссылке без кавычек (см. раздел 5). Реализация: `core/quality.py` → `mode_description`; в режиме `--recheck` без источника строки нет (качество там не используется).
-* Вывод по каждому треку информативен (реальные прогоны v0.0.2):
+Дополнительные флаги качества:
+* `--force-mp3` - конвертирует AAC в MP3 (64 или 192 kbps CBR) при `-q 0` или `-q 1`. С режимами `2/192/256/320` не используется (код возврата `2`).
+* `--compatibility-level 1` - никогда не запрашивает FLAC (ни при `-q 2`, ни при `-q 192/256/320`) и сохраняет MP3 с тегами **ID3v2.3** вместо ID3v2.4 для старых плееров и автомагнитол.
+* Если источником уже является MP3 нужного битрейта, FFmpeg не вызывается - файл сохраняется напрямую.
+* Фактический активный режим всегда печатается в шапке запуска (например, `Качество: -q 320 -> MP3 320kbps CBR (FLAC проверяется; без FLAC - не выше источника)`).
 
-  ```
-  Качество: -q 320 → MP3 320kbps CBR (FLAC проверяется; без FLAC — не выше источника)
-  …
-  [1/1] [FLAC] Загружается DEAD BLONDE - Бесприданница.mp3
-    API вернул: lossless FLAC (источник)
-    Будет сконвертирован: .mp3 (FLAC -> MP3 320kbps CBR)
-  INFO: [FFmpeg] Транскодирование: FLAC -> MP3 320kbps CBR
+### Пути сохранения и шаблоны
 
-  [1/1] [AAC 192kbps] Загружается Laid Back - So This Is X-mas.mp3
-    API вернул: контейнер=MP4 кодек=AAC заявленный битрейт=192
-    Будет сохранен с расширением: .mp3 (AAC -> MP3 192kbps)
-  INFO: [FFmpeg] Транскодирование: AAC -> MP3 192kbps
-  ```
+* `--dir PATH` - корневая папка загрузки (по умолчанию текущий каталог).
+* `--path-pattern PATTERN` - шаблон пути внутри `--dir`. Если не указан, выбирается автоматически по типу источника:
 
-  Первый трек — lossless есть, MP3 собран из FLAC ровно 320000 бит/с; второй — lossless нет, битрейт ограничен источником (192), апскейла нет.
-
----
-
-## 7. Куда сохранять: `--dir`, `--path-pattern`
-
-* `--dir PATH` — корень (по умолчанию текущий каталог).
-* `--path-pattern PATTERN` — путь внутри `--dir`. **Если ключ не задан явно,
-  шаблон выбирается автоматически по типу распознанного источника:**
-
-| Источник | Тип | Шаблон по умолчанию |
-|---|---|---|
-| `/track/<id>`, `/album/<id>/track/<id>`, `--track-id` | одиночный трек | `{artists} - {title}` |
-| `/album/<id>`, `--album-id` | альбом целиком | `{artists} - {album}/{track_number_padded} {artists} - {title}` |
-| `/artist/<id>`, `--artist-id` | дискография артиста | `{artists}/{album}/{track_number_padded} {artists} - {title}` |
-| `/artist/<id>/tracks` | все треки артиста | `{artists}/{artists} - {title}` |
-| `/artist/<id>/podcasts` | подкасты артиста | `{artists}/{artists} - {title}` |
-| `/playlists/ar.<uuid>` | автоплейлист треков артиста | `{artists}/{artists} - {title}` |
-| `/playlists/<uuid>`, `--playlist-id <uuid>` | плейлист по UUID | `{playlist}/{artists} - {title}` |
-| `/playlists/lk.<uuid>` | чужие «Мне нравится» по UUID | `{playlist}/{artists} - {title}` |
-| `/users/<login>/playlists/<kind>` | плейлист старого формата | `{playlist}/{artists} - {title}` |
-| `--playlist-id likes` | свои «Мне нравится» | `{playlist}/{artists} - {title}` |
-
-  Выбор шаблона печатается в консоли (`Шаблон пути выбран по типу источника (плейлист): …`).
-  Одиночный трек без `--path-pattern` сохраняется прямо в `--dir`, без промежуточных
-  папок; плейлист — в папку с **оригинальным названием плейлиста** из Яндекс Музыки
-  (`playlist.title`, при пустом имени — `Плейлист`).
-  Если `--path-pattern` указан явно, он используется без изменений — контекст на него не влияет.
-
-Плейсхолдеры:
-
-| Плейсхолдер | Что подставляет |
+| Тип источника | Шаблон по умолчанию |
 |---|---|
-| `{id}` | ID трека |
-| `{title}` | название трека |
-| `{artists}` / `{artist}` | все артисты / первый артист |
-| `{album}` / `{album_artist}` | альбом / альбомный артист |
-| `{playlist}` | название плейлиста-источника (для одиночных треков/альбомов — пусто) |
-| `{track_number}`, `{track_number_padded}` | **сквозной** номер в релизе (01…32) — уникален, спасает многодисники |
-| `{real_track_number}`, `{real_track_number_padded}` | номер из API внутри тома (в каждом томе с 1) |
-| `{disc_number}` | номер тома/диска |
-| `{year}` | год (цепочка: `album.year` → `album.release_date` → `track.pub_date`) |
-| `{genre}`, `{duration}`, `{bitrate}` | жанр / длительность, с / битрейт |
-| `{extension}`, `{extension_no_dot}` | `.m4a` / `m4a` |
+| Одиночный трек (`/track/...`, `--track-id`) | `{artists} - {title}` |
+| Альбом (`/album/...`, `--album-id`) | `{artists} - {album}/{track_number_padded} {artists} - {title}` |
+| Дискография артиста (`/artist/<id>`, `--artist-id`) | `{artists}/{album}/{track_number_padded} {artists} - {title}` |
+| Треки/подкасты артиста, автоплейлист `ar.<uuid>` | `{artists}/{artists} - {title}` |
+| Плейлист (`<uuid>`, `lk.<uuid>`, `likes`, старый формат) | `{playlist}/{artists} - {title}` |
 
-Пустые значения плейсхолдеров вырезаются — путь просто становится короче
-(поэтому `{playlist}` вне контекста плейлиста не создаёт пустую папку).
+**Доступные плейсхолдеры:**
 
----
-
-## 8. Как ведёт себя программа при записи файлов
-
-* **По умолчанию чужие файлы не затираются.** Если в целевом каталоге уже есть файл с таким именем, новый трек получает `Название (1).m4a` + предупреждение `⚠️ Совпадение имён: …`. То же касается конвертации: FFmpeg вызывается с `-n` (запрет перезаписи), а при `--overwrite` — с `-y`.
-* **`--skip-existing`** — пропускать треки, чьё имя (без расширения) уже есть **в целевом каталоге** этого трека: `⏭️ Пропущено (уже есть): N`. Проверка идёт только по файлам `.mp3/.m4a/.flac/.mp4` в той папке, куда пошёл бы файл, — а не по всему дереву `--dir`. Список каталога читается один раз на директорию (кэш на прогон).
-* **`--overwrite`** — разрешает перезапись существующего пути (и скачивание, и конвертацию).
-* **Приоритет флагов:** `--skip-existing` сильнее `--overwrite`. Если заданы оба, уже скачанный трек всё равно пропускается — `--overwrite` не заставляет перекачивать его заново (он работает только для тех треков, которые не были пропущены). Флаги не конфликтуют и не требуют `--force`.
-* **`--skip-existing` без обращения к API.** Если в `--path-pattern` нет `{bitrate}`, `{extension}` и `{extension_no_dot}`, имя файла не зависит от выбранного потока — наличие файла проверяется **до** `tracks_file_info`, и на пропущенный трек не тратится ни одного сетевого запроса. С этими плейсхолдерами запрос обязателен, поскольку имя становится известно только после ответа API.
-* **Атомарность скачивания.** Данные пишутся во временный файл `имя.part`, и только после успешной загрузки переименовываются в готовый файл с реальным расширением. Поэтому оборванная загрузка не оставляет «готовый» файл и не будет воспринята как уже скачанная; `.part` удаляются при ошибке.
-* **Конвертация не приписывает успех наугад:** успех засчитывается только если целевой файл реально создан или перезаписан в этом запуске (FFmpeg 9.x умеет возвращать код 0, ничего не записав). Исходник при неудаче сохраняется.
-* **`--unsafe-path`** — отключить санитайзер имён (символы Windows/POSIX сохраняются как есть; небезопасно, ФС может отказать). Служебные `/` `\` из значений плейсхолдеров вырезаются всегда на уровне разбора пути.
-
----
-
-## 9. Метаданные: обложка, тексты, теги
-
-### Обложка
-
-* Встраивается в теги **по умолчанию** (`--embed-cover` — явное включение).
-* `--no-embed-cover` — не встраивать, а класть рядом `cover.jpg`.
-* `--cover-resolution original|N` — превью Яндекса: квадрат `100/200/300/600/1000` или `original`; по умолчанию `600`. Недостающий размер (например 500) автоматически заменяется ближайшим доступным: **запрошенный → 1000 → 600 → 300 → 200 → 100**.
-* Если **родной размер** конкретной обложки меньше запрошенного, CDN отдаёт картинку родного размера без апскейла (например 500×508 вместо 600×600). Это не потеря качества — это максимум источника.
-* Тип картинки (JPEG/PNG) определяется по сигнатуре байтов, а не по имени URL, — в том числе при чтении из кэша.
-* Кэш: in-memory (альбом) + диск `~/.ymd/covers`.
-
-### Тексты (`--lyrics-format`)
-
-| Значение | Поведение |
+| Плейсхолдер | Значение |
 |---|---|
-| `NONE` (по умолчанию) | не запрашивать |
-| `TEXT` | текст **в теги** (`USLT` / `©lyr` / Vorbis `LYRICS`), файла рядом нет |
-| `LRC` | рядом файл `<название>.lrc`; если синхронного текста нет — в теги резервом кладется обычный текст |
+| `{id}`, `{title}` | ID трека / название |
+| `{artists}`, `{artist}` | все артисты / первый артист |
+| `{album}`, `{album_artist}` | название альбома / альбомный артист |
+| `{playlist}` | название плейлиста (вне плейлистов - пусто) |
+| `{track_number}`, `{track_number_padded}` | сквозной номер трека в релизе (`01..32`, решает многодисковые альбомы) |
+| `{real_track_number}`, `{real_track_number_padded}` | номер трека внутри диска/тома |
+| `{disc_number}` | номер диска |
+| `{year}`, `{genre}` | год (`album.year` -> `release_date` -> `track.pub_date`) / жанр |
+| `{duration}`, `{bitrate}` | длительность (сек) / битрейт |
+| `{extension}`, `{extension_no_dot}` | расширение с точкой (`.mp3`) и без (`mp3`) |
 
-Отсутствие текстов — это пустой источник Яндекса, а не ошибка.
+Пустые плейсхолдеры и пустые сегменты пути автоматически схлопываются.
 
-### Теги по форматам
+### Поведение при записи файлов
 
-* **MP3** — ID3v2.4, а с `--compatibility-level 1` — **ID3v2.3**: `TIT2 TALB TPE1 TPE2 TDRC TRCK TPOS TCON USLT APIC WOAF`. Перед записью старые `USLT`/`APIC` удаляются — дублей кадров не появляется.
-* **M4A** — атомы: `©nam ©alb ©ART aART ©day trkn disk ©gen ©lyr covr ©cmt` (номера трека/диска — целые числа).
-* **FLAC** — Vorbis: `TITLE ALBUM ARTIST ALBUMARTIST DATE TRACKNUMBER DISCNUMBER GENRE LYRICS` + `METADATA_BLOCK_PICTURE`; перед врезанием новой обложки старые картинки из файла снимаются, так что дублей изображений нет.
-* Ссылка на трек: `WOAF = https://music.yandex.ru/track/<id>` / `©cmt` / `comment` — во всех трёх форматах.
-* Год собирается по цепочке `album.year → album.release_date → track.pub_date`.
-* Не удалось записать теги — файл остаётся скачанным, печатается `⚠️ Теги не записаны: …`.
+* **Защита от перезаписи:** по умолчанию существующие файлы не затираются - новому файлу добавляется суффикс ` (1)` и выводится предупреждение о совпадении имен.
+* **`--skip-existing`:** пропускает треки, имя которых (без расширения) уже есть в целевой папке (`.mp3`, `.m4a`, `.flac`, `.mp4`). Если в шаблоне нет `{bitrate}`/`{extension}`, проверка идет до запроса `tracks_file_info` (0 сетевых запросов на пропущенный трек).
+* **`--overwrite`:** разрешает перезапись существующих файлов (и при скачивании, и в FFmpeg). При совместном использовании `--skip-existing` имеет приоритет над `--overwrite`.
+* **Атомарная запись:** данные пишутся потоково во временный `.part` и переименовываются в целевой файл только после завершения. При ошибке или `Ctrl+C` временные файлы удаляются.
+* **`--unsafe-path`:** отключает санитайзер символов в именах (служебные разделители пути `/` и `\` по-прежнему вырезаются из значений плейсхолдеров).
 
----
+### Метаданные: обложки, тексты, теги
 
-## 10. Отбор треков
+**Обложки:**
+* По умолчанию встраиваются в теги (`--embed-cover`); с `--no-embed-cover` сохраняются рядом в файл `cover.jpg`.
+* `--cover-resolution original|N` (по умолчанию `600`, допустимы `100/200/300/600/1000` или `original`). Недостающий размер автоматически откатывается к ближайшему доступному (`запрошенный -> 1000 -> 600 -> 300 -> 200 -> 100`).
+* Если родной размер обложки на CDN меньше запрошенного, программа определяет фактические размеры (PNG/JPEG) и один раз выводит предупреждение `у источника максимум WxH`.
+* Тип картинки (JPEG/PNG) определяется по сигнатуре байтов. Кэш двухуровневый: в памяти (LRU на 12 записей) и на диске `~/.ymd/covers` (автоматический лимит 500 файлов / 100 МБ с вытеснением старых по `mtime`). Очистить кэш можно флагом `--clear-cache`.
 
-* `--stick-to-artist` — для источника «артист»: только релизы/треки, где артист основной.
-* `--only-music` — для источника «артист»: пропускает немузыкальные релизы (`meta_type=podcast`, аудиокниги и т.п.). Если у артиста только аудиокниги, будет `Найдено треков: 0` и `rc=0` — это корректная работа фильтра, а не ошибка.
-* Недоступные треки: `🚫 … (НЕДОСТУПЕН)`; список — `--save-unavailable`.
+**Тексты песен (`--lyrics-format`):**
+* `NONE` (по умолчанию) - не запрашивать.
+* `TEXT` - записать текст в теги (`USLT` / `©lyr` / `LYRICS`).
+* `LRC` - сохранить синхронный текст рядом в `<имя>.lrc`; если синхронного текста нет, в теги записывается обычный текст.
 
----
+**Теги по форматам:**
+* **MP3:** ID3v2.4 (или ID3v2.3 при `--compatibility-level 1`): `TIT2 TALB TPE1 TPE2 TDRC TRCK TPOS TCON USLT APIC WOAF`. Старые кадры `USLT`/`APIC` очищаются перед записью.
+* **M4A:** `©nam ©alb ©ART aART ©day trkn disk ©gen ©lyr covr ©cmt`.
+* **FLAC:** Vorbis-комментарии (`TITLE ALBUM ARTIST ALBUMARTIST DATE TRACKNUMBER DISCNUMBER GENRE LYRICS COMMENT`) и `METADATA_BLOCK_PICTURE` без дублей.
+* Ссылка `https://music.yandex.ru/track/<id>` всегда записывается в теги во всех форматах. Для подкастов и аудиокниг из листинга артиста недостающие `year`/`genre` автоматически догружаются из полных данных альбома.
 
-## 11. Режимы и отчёты
+### Фильтрация, пакетная работа и режимы
 
-| Ключ | Результат |
+| Ключ | Назначение |
 |---|---|
-| `--list-only` | ничего не качает; файл `tracks_list_<YYYYMMDD_HHMMSS>.txt` (строки `Артист - Название` без отступов в начале, недоступные `🚫 … (НЕДОСТУПЕН)`); в консоли `Найдено треков: N`, `Список сохранён: <путь>` |
-| `--dry-run` | план без сети и записи на диск: печатает, какие пути будут заняты (`⬇️ Скачал бы: …`) и сводку `📋 ПЛАН`; целевые папки не создаются, `.part`-файлов нет |
-| `--download-archive FILE` | ID скачанных треков пишутся в текстовый файл (yt-dlp style); трек из архива пропускается **до** обращения к API (`⏭️ Пропущено (в архиве)`) |
-| `--write-m3u` | после закачки рядом с файлами создаётся плейлист `<Источник>.m3u8` (UTF-8, `#EXTM3U`/`#EXTINF`, относительные пути с `/`) — открывается любым плеером |
-| `--limit N` | брать не более N треков источника (первый N в исходном порядке; применяется после `--reverse`) |
-| `--reverse` | обработать треки источника в обратном порядке (последний трек альбома — первым); удобно с `--limit` для докачки «с хвоста» |
-| `--batch-file FILE` | файл с одной ссылкой на строку (UTF-8; `#` в начале строки — комментарий, пустые строки игнорируются); все ссылки обрабатываются последовательно одним клиентом; ошибка одной ссылки не прерывает остальные; в конце `📦 ИТОГИ ПАКЕТА`, `rc=1`, если была хотя бы одна ошибка |
-| `--clear-cache` | удалить содержимое `~/.ymd/covers` (кэш обложек; `.env` и `config.ini` не трогаются) и выйти (`rc=0`), либо очистить кэш перед закачкой, если указан источник |
-| `--save-unavailable` | `unavailable_tracks_<timestamp>.txt`, создаётся только если были недоступные |
-| `--recheck` | сканирует `--dir` и пишет `bitrate_report_<timestamp>.txt` с фактическими битрейтами. Проверяет все аудиоформаты программы (`.mp3`, `.m4a`, `.mp4`, `.flac`) через `mutagen`; файлы без определённого битрейта попадают в отдельную строку отчёта (см. раздел 20). Работает без источника, токена и сети |
-| `--raw-bitrates` | модификатор `--recheck`: группировать по точным битрейтам из `mutagen` без округления (по умолчанию lossy-битрейты «прилипают» к стандартной сетке: `64/65/66` → ~64, `192/195` → ~192; FLAC не округляется) |
+| `--stick-to-artist` | для источника "артист": только релизы, где артист указан основным |
+| `--only-music` | для источника "артист": исключает подкасты и аудиокниги |
+| `--limit N` | обработать не более `N` треков источника (применяется после `--reverse`) |
+| `--reverse` | развернуть порядок треков источника (удобно с `--limit` для докачки новых треков с хвоста) |
+| `--download-archive FILE` | файл с ID скачанных треков (в стиле `yt-dlp`); повторные запуски пропускают их до обращения к API, даже если файлы переименованы или перенесены |
+| `--batch-file FILE` | последовательная обработка списка ссылок из файла (`#` - комментарий, пустые строки игнорируются) через один HTTP-клиент |
+| `--write-m3u` | создает рядом с файлами плейлист `<Источник>.m3u8` (UTF-8, `#EXTM3U`/`#EXTINF`, относительные пути через `/`) |
+| `--dry-run` | выводит план путей и пропусков без запросов `tracks_file_info` и без записи на диск |
+| `--list-only` | сохраняет список треков в `tracks_list_<timestamp>.txt` без скачивания |
+| `--save-unavailable` | сохраняет список недоступных треков в `unavailable_tracks_<timestamp>.txt` |
+| `--recheck` | автономная проверка битрейтов всех аудиофайлов (`.mp3`, `.m4a`, `.mp4`, `.flac`) в `--dir` через `mutagen` (отчет `bitrate_report_<timestamp>.txt`); по умолчанию группирует lossy-битрейты к стандартной сетке |
+| `--raw-bitrates` | модификатор `--recheck`: выводит точные неокругленные битрейты из `mutagen` |
+| `--clear-cache` | очищает кэш обложек `~/.ymd/covers` (не затрагивая `.env` и `config.ini`); работает и автономно, и перед закачкой |
 
-Итог любого прогона:
+### Сеть, надежность и коды возврата
 
+* **HTTP Keep-Alive:** все запросы (API, Device Flow, обложки, fallback) идут через единую `requests.Session` с учетом `--proxy`, `--timeout` и `--no-check-certificate`.
+* **Ретраи и backoff на `429`:** сетевые обрывы, таймауты и `5xx` повторяются по `--tries` и `--retry-delay`. При `429 Too Many Requests` учитывается заголовок `Retry-After` (секунды или HTTP-дата), либо пауза растет экспоненциально с потолком `60` с. Ошибки `400/401/403/404` не повторяются.
+* **Прогресс-бар:** отображается одной строкой (`МБ`, `%`, скорость) только в интерактивном терминале (TTY); отключается флагом `--no-progress`.
+* **Коды возврата:**
+  * `0` - успешное завершение (включая 0 треков после фильтрации).
+  * `1` - ошибка API, авторизации, недоступного источника, сети после повторов или хотя бы одной ссылки в `--batch-file`.
+  * `2` - ошибка аргументов CLI или невалидный `config.ini`.
+  * `130` - прерывание по `Ctrl+C`.
+
+---
+
+## Примеры команд
+
+**Один трек в максимальном качестве (FLAC или MP3):**
+```bash
+ymd --url "[https://music.yandex.ru/album/34454581/track/134036245](https://music.yandex.ru/album/34454581/track/134036245)" -q 2
 ```
-📊 СТАТИСТИКА ЗАГРУЗКИ:
-✅ Скачано: 20
-⏭️ Пропущено (уже есть): 0
-🚫 Недоступно: 0
-❌ Ошибки: 0
-📝 Всего: 20
+
+**Регулярная синхронизация "Мне нравится" с архивом и плейлистом `.m3u8`:**
+```bash
+ymd --playlist-id likes -q 320 --dir D:\Music --download-archive D:\Music\archive.txt --write-m3u --delay 1
+```
+
+**Забрать 10 последних добавленных треков из плейлиста:**
+```bash
+ymd --url "[https://music.yandex.ru/playlists/lk](https://music.yandex.ru/playlists/lk).<uuid>" -q 2 --reverse --limit 10
+```
+
+**Пакетная загрузка нескольких ссылок из файла:**
+```bash
+ymd --batch-file links.txt -q 320 --dir D:\Music --skip-existing --delay 1
+```
+
+**Предпросмотр раскладки файлов без скачивания (`--dry-run`):**
+```bash
+ymd --album-id 36526 --path-pattern "{album_artist}/{year} - {album}/CD{disc_number}/{real_track_number_padded} - {title}" --dry-run
+```
+
+**Дискография артиста без подкастов и сторонних релизов:**
+```bash
+ymd --url "[https://music.yandex.ru/artist/25114406](https://music.yandex.ru/artist/25114406)" -q 320 --stick-to-artist --only-music --skip-existing
+```
+
+**Максимальная совместимость со старыми плеерами (без FLAC, ID3v2.3):**
+```bash
+ymd --album-id 36526 -q 2 --compatibility-level 1
+```
+
+**Обложка отдельным файлом и тексты в теги:**
+```bash
+ymd --album-id 30325160 --no-embed-cover --lyrics-format TEXT --cover-resolution original
+```
+
+**Проверка битрейтов скачанной библиотеки (без сети и токена):**
+```bash
+ymd --dir D:\Music --recheck
+ymd --dir D:\Music --recheck --raw-bitrates
+```
+
+**Очистка кэша обложек:**
+```bash
+ymd --clear-cache
+```
+
+**Работа через SOCKS5-прокси:**
+```bash
+ymd --album-id 41097326 -q 2 --proxy socks5://127.0.0.1:1080 --delay 1 --tries 4 --retry-delay 3
 ```
 
 ---
 
-## 12. Сеть и надёжность
-
-| Ключ | По умолчанию | Назначение |
-|---|---|---|
-| `-t`, `--token` | — | OAuth-токен (см. раздел 3) |
-| `--tries N` | `20` | число повторов неудачного запроса |
-| `--retry-delay SEC` | `5` | пауза между повторами |
-| `--delay SEC` | `0` | пауза между треками (рекомендуем `1` — заметно снижает риск `429`) |
-| `--timeout SEC` | `20` | таймаут запроса/скачивания |
-| `--proxy URL` | — | например `socks5://127.0.0.1:1080` (для `socks5://` нужен `pysocks` — ставится автоматически как зависимость `requests[socks]`) |
-| `--no-check-certificate` | выкл | отключить проверку TLS (с предупреждением) |
-
-* Сетевые сбои, таймауты и `5xx` повторяются автоматически (`--tries`, `--retry-delay`, фиксированная пауза).
-* **Умный backoff на `429 Too Many Requests`:** если сервер прислал заголовок `Retry-After` (секунды или HTTP-дата), программа спит ровно указанное время; иначе пауза растёт экспоненциально от `--retry-delay` (`retry_delay · 2^(попытка-1)`). И server-пауза, и экспоненциальная ограничены потолком `MAX_BACKOFF_DELAY = 60 c`; при `--retry-delay 0` программа не спит вовсе (для пакетных прогонов и тестов).
-* **Ошибки «запрос заведомо неверный» не повторяются**: `404 Not Found`, `400 Bad Request`, `401/403 Unauthorized` (мёртвая ссылка, неверный ID, просроченный токен, приватный плейлист) завершают прогон сразу с понятным текстом — вместо бессмысленных 20 повторов. Остальное (`429`, `5xx`, обрывы связи, таймауты) библиотека отдаёт как `NetworkError`, и такие запросы повторяются по `--tries` и `--retry-delay`.
-* **Один HTTP-клиент на прогон (Keep-Alive).** Все запросы — API, Device Flow (OAuth), обложки и
-  HTML-fallback — идут через один `requests.Session`, поэтому для альбома из 20 треков TLS-хендшейк
-  выполняется один раз, а не двадцать. `--proxy`, `--timeout` и `--no-check-certificate` применяются
-  ко всем этим запросам, включая получение токена.
-* **Закачка аудио идёт потоково** (чанками сразу в `.part`), а не целиком в память, поэтому размер
-  файла не ограничен ОЗУ. Обложки кэшируются в памяти (LRU на 12 записей): для релиза с одной
-  обложкой на все треки она скачивается один раз. **Дисковый кэш обложек `~/.ymd/covers` автоматически
-  ограничивается**: при превышении 500 файлов или 100 МБ старые файлы (по времени модификации)
-  вытесняются; полностью очистить кэш — `--clear-cache`.
-* **Прогресс-бар загрузки** (одна строка: процент, МБ и скорость МБ/с) рисуется только когда вывод —
-  интерактивный терминал (TTY) и не задан `--no-progress`; в логах, пайпах и CI строки прогресса нет.
-* **Токен не попадает ни в один вывод**: ни в консоль, ни в отчёты, ни в `--debug` traceback.
-  Файл `.env` создаётся с правами `0600` (POSIX) и читается с поддержкой UTF-8 BOM.
-* Числовые параметры CLI принимают только допустимые значения: `--tries` и `--timeout` — целые **≥ 1**, `--retry-delay` — целое **≥ 0**, `--delay` — число **≥ 0**, `--cover-resolution` — `original` или число **≥ 100**, `--track-id`/`--album-id`/`--artist-id` — целое **≥ 1**. Например, `--timeout 0` или `--tries -1` — ошибка разбора аргументов с кодом `2` (`argument --timeout: '0' must be at least 1`).
-
----
-
-## 13. Коды возврата
-
-| Код | Когда |
-|---|---|
-| `0` | успех, в том числе «Не найдено треков» (например `--only-music` по артисту-аудиокниге) |
-| `1` | ошибка (мёртвая ссылка, приватный плейлист, чужой `likes`, сбой авторизации, сетевой провал после повторов, в `--batch-file` — хотя бы одна ссылка упала) |
-| `2` | ошибка разбора аргументов (нет источника без `--recheck`, неверное значение ключа, `--force-mp3` не с `-q 0/1`) |
-| `130` | Ctrl+C |
-
----
-
-## 14. Полная справка по ключам
-
-Первая строка вывода `ymd -h` (и запуска без аргументов) — баннер с версией, затем `usage:`, группы
-ключей и блок `examples:`. Правая колонка описаний выровнена по самой длинной опции группы.
-
-Синтаксис из `ymd --help`:
+## Полная справка по ключам CLI
 
 ```text
 usage: ymd [-h] [-v] [--url URL | --track-id ID | --album-id ID |
@@ -616,354 +594,168 @@ usage: ymd [-h] [-v] [--url URL | --track-id ID | --album-id ID |
            [--no-config] [-d]
 ```
 
-| Ключ | По умолч. | Назначение |
+| Ключ | По умолчанию | Назначение |
 |---|---|---|
-| `-h, --help` | — | полная справка по CLI |
-| `-v, --version` | — | показать версию программы (`ymd 0.0.4`) и выйти |
-| `--url` | — | ссылка на трек/альбом/артиста/плейлист (раздел 5) |
-| `--track-id` | — | ID трека |
-| `--album-id` | — | ID альбома |
-| `--artist-id` | — | ID артиста (вся дискография) |
-| `--playlist-id` | — | `владелец/номер`, UUID, `lk.<uuid>`, `likes` |
-| `--batch-file` | — | файл со ссылками (по одной на строку, `#` — комментарий); последовательная обработка одним клиентом (раздел 11) |
-| `--clear-cache` | выкл | очистить кэш обложек `~/.ymd/covers` (только кэш; `.env` и `config.ini` не трогаются) и выйти, либо очистить перед закачкой |
-| `--recheck` | выкл | отчёт фактических битрейтов аудиофайлов в `--dir` (самостоятельный режим) |
-| `--raw-bitrates` | выкл | с `--recheck`: точные битрейты из `mutagen` без округления к сетке |
-| `-q, --quality` | `0` | `0/1/2/192/256/320` (раздел 6) |
-| `--force-mp3` | выкл | AAC → MP3 при `-q 0/1` |
-| `--dir` | `.` | корень загрузки |
-| `--path-pattern` | не задан → шаблон выбирается по типу источника (раздел 7) | путь внутри `--dir` |
-| `--compatibility-level` | `0` | `1` — никогда не просить FLAC + писать ID3v2.3 |
+| `-h, --help` | - | справка по CLI с примерами |
+| `-v, --version` | - | вывести версию (`ymd 0.0.4`) и выйти |
+| `--url` | - | ссылка на трек, альбом, артиста или плейлист |
+| `--track-id` | - | ID трека |
+| `--album-id` | - | ID альбома |
+| `--artist-id` | - | ID артиста (дискография) |
+| `--playlist-id` | - | `владелец/номер`, UUID, `lk.<uuid>` или `likes` |
+| `--batch-file` | - | файл со ссылками (по одной на строку, `#` - комментарий) |
+| `--clear-cache` | выкл | очистить `~/.ymd/covers` (автономно или перед закачкой) |
+| `--recheck` | выкл | отчет по фактическим битрейтам файлов в `--dir` |
+| `--raw-bitrates` | выкл | с `--recheck`: точные битрейты без округления к сетке |
+| `-q, --quality` | `0` | качество: `0`, `1`, `2`, `192`, `256`, `320` |
+| `--force-mp3` | выкл | конвертировать AAC в MP3 при `-q 0/1` |
+| `--dir` | `.` | корневой каталог сохранения |
+| `--path-pattern` | по типу источника | шаблон пути внутри `--dir` |
+| `--compatibility-level` | `0` | `1` - без FLAC и с тегами ID3v2.3 |
 | `--overwrite` | выкл | перезаписывать существующие файлы |
-| `--skip-existing` | выкл | пропускать уже скачанные по имени (в целевом каталоге трека) |
-| `--unsafe-path` | выкл | отключить санитайзер имён |
-| `--list-only` | выкл | только список, без скачивания |
-| `--download-archive` | — | файл с ID скачанных треков; повторный прогон их пропускает (раздел 11) |
-| `--write-m3u` | выкл | после закачки — плейлист `<Источник>.m3u8` рядом с файлами |
-| `--limit` | — | взять не более N треков источника |
-| `--reverse` | выкл | обработать треки источника в обратном порядке |
-| `--dry-run` | выкл | план путей без сети и записи на диск (раздел 11) |
-| `--save-unavailable` | выкл | файл со списком недоступных треков |
-| `--stick-to-artist` | выкл | для артиста — только его релизы |
-| `--only-music` | выкл | для артиста — без подкастов/аудиокниг |
-| `--embed-cover` | вкл (по умолчанию) | встраивать обложку |
-| `--no-embed-cover` | — | обложка рядом файлом `cover.jpg` |
-| `--cover-resolution` | `600` | `original` или `N ≥ 100` |
-| `--lyrics-format` | `NONE` | `NONE/TEXT/LRC` |
-| `-t, --token` | env `YANDEX_MUSIC_TOKEN` → `.env` (`./.env`, `~/.ymd/.env`) → device flow | OAuth-токен |
-| `--tries` | `20` | число повторов запроса |
-| `--retry-delay` | `5` | пауза между повторами, с |
-| `--delay` | `0` | пауза между треками, с |
-| `--timeout` | `20` | таймаут запроса, с |
-| `--proxy` | — | URL прокси |
-| `--no-check-certificate` | выкл | не проверять TLS |
-| `--no-progress` | выкл | не рисовать прогресс-бар закачки (даже в терминале) |
-| `--config` | — | явный путь к config.ini (по умолчанию `~/.ymd/config.ini`, раздел 3.4) |
-| `--no-config` | выкл | полностью игнорировать `~/.ymd/config.ini` |
-| `-d, --debug` | выкл | полный traceback ошибок |
+| `--skip-existing` | выкл | пропускать уже существующие в целевой папке файлы |
+| `--unsafe-path` | выкл | отключить санитайзер имен файлов |
+| `--list-only` | выкл | сохранить список треков без скачивания |
+| `--download-archive` | - | файл архива ID скачанных треков |
+| `--write-m3u` | выкл | создать `.m3u8` плейлист рядом со скачанными файлами |
+| `--limit` | - | ограничить обработку первыми `N` треками |
+| `--reverse` | выкл | развернуть порядок треков источника |
+| `--dry-run` | выкл | показать план загрузки без сети и записи на диск |
+| `--save-unavailable` | выкл | сохранить список недоступных треков в файл |
+| `--stick-to-artist` | выкл | для артиста: только основные релизы |
+| `--only-music` | выкл | для артиста: пропустить подкасты и аудиокниги |
+| `--embed-cover` | вкл | встраивать обложку в теги |
+| `--no-embed-cover` | - | сохранять обложку рядом как `cover.jpg` |
+| `--cover-resolution` | `600` | размер обложки: `original` или число >= 100 |
+| `--lyrics-format` | `NONE` | формат текстов: `NONE`, `TEXT`, `LRC` |
+| `-t, --token` | env / `.env` / Device Flow | OAuth-токен Яндекс ID |
+| `--tries` | `20` | количество повторов при сетевом сбое (>= 1) |
+| `--retry-delay` | `5` | базовая пауза между повторами, сек (>= 0) |
+| `--delay` | `0` | пауза между треками, сек (>= 0) |
+| `--timeout` | `20` | таймаут запросов и скачивания, сек (>= 1) |
+| `--proxy` | - | URL прокси (`http://...`, `socks5://...`) |
+| `--no-check-certificate` | выкл | отключить проверку TLS-сертификатов |
+| `--no-progress` | выкл | отключить прогресс-бар в терминале |
+| `--config` | `~/.ymd/config.ini` | явный путь к INI-конфигу |
+| `--no-config` | выкл | игнорировать конфиг по умолчанию |
+| `-d, --debug` | выкл | подробный вывод и полный traceback ошибок |
 
 ---
 
-## 15. Примеры
+## Структура проекта
 
-Ниже — команды установленной программы (`pipx` или `pip`). Без установки заменяйте `ymd` на `python -m ymd`.
-
-**Один трек в максимальном качестве**
-```bash
-ymd --url https://music.yandex.ru/album/34454581/track/134036245 -q 2
+```text
+ytd/
+├── .github/workflows/ci.yml   CI: ruff, mypy, pytest (Ubuntu + Windows, Python 3.10/3.12/3.14)
+├── pyproject.toml             метаданные пакета, зависимости, точка входа ymd
+├── README.md
+├── tests/                     офлайн и интеграционные тесты (742 теста)
+└── ymd/
+    ├── __main__.py            точка входа (python -m ymd)
+    ├── config.py              AppConfig, константы, плейсхолдеры путей
+    ├── exceptions.py          иерархия исключений (API / resolve / download / metadata / fs)
+    ├── api/
+    │   ├── client.py          ConfiguredRequest, Keep-Alive, ретраи, 429 backoff, Device Flow
+    │   └── resolver.py        разбор ссылок и ID в источники API
+    ├── cli/
+    │   ├── parser.py          парсер CLI, чтение .env и config.ini
+    │   └── main.py            оркестратор прогона, batch-режим, отчеты
+    ├── core/
+    │   ├── archive.py         DownloadArchive (--download-archive)
+    │   ├── quality.py         матрица качества, выбор потока и план конвертации
+    │   ├── downloader.py      потоковая загрузка в .part, нумерация, коллизии, .m3u8, --recheck
+    │   └── converter.py       FFmpeg: конвертация в MP3 и ремукс в FLAC
+    ├── metadata/
+    │   ├── tags.py            запись ID3v2.4/v2.3, MP4-атомов и Vorbis
+    │   ├── covers.py          обложки, определение размеров PNG/JPEG, LRU и дисковый кэш
+    │   └── lyrics.py          тексты песен (TEXT / LRC)
+    └── filesystem/
+        ├── naming.py          шаблоны путей, плейсхолдеры, санитайзер
+        └── paths.py           безопасная запись, уникальные имена, контекстные шаблоны
 ```
-FLAC-поток пересобирается (ремукс) в `.flac` (Vorbis-теги + `METADATA_BLOCK_PICTURE`); если lossless нет — лучший lossy-поток источника **обязательно конвертируется в `.mp3`** с битрейтом источника (сырого `.m4a` не будет).
-
-**Альбом AAC 192, «докачать» только новое**
-```bash
-ymd --url https://music.yandex.ru/album/36526 -q 1 --dir D:\Music --skip-existing
-```
-Уже лежащие файлы → `⏭️ Пропущено (уже есть)`.
-
-**Артист: MP3 максимум, без аудиокниг и featuring**
-```bash
-ymd --url https://music.yandex.ru/artist/25114406 -q 320 --stick-to-artist --only-music
-```
-Запрошенный 320 берётся из FLAC, если lossless есть (CBR 320 через FFmpeg); для lossy-источника битрейт не превысит API-значение (например, даст 256).
-
-**«Мне нравится» своего аккаунта и чужого**
-```bash
-ymd --playlist-id likes -q 1 --list-only
-ymd --url https://music.yandex.ru/playlists/lk.<uuid> -q 1
-ymd --url https://music.yandex.ru/users/<login>/playlists/3 -q 1
-```
-Списки последних двух команд идентичны, если `<login>` — владелец этого `lk.<uuid>` (это один и тот же плейлист, записанный по-старому и по-новому); чужой keyword `likes` даст понятную ошибку с подсказкой взять `lk.<uuid>` или старый адрес `…/playlists/3`.
-
-**Сохранить AAC, но получить MP3**
-```bash
-ymd --album-id 36526 -q 1 --force-mp3
-```
-Без FFmpeg в `PATH` — предупреждение, файлы останутся `.m4a`, прогон не падает. С `-q 2/192/256/320` этот флаг запрещён (код `2`) — эти режимы и так всегда отдают `.mp3`/`.flac`.
-
-**Только список и недоступные треки**
-```bash
-ymd --url https://music.yandex.ru/artist/16313518 --list-only --save-unavailable
-```
-
-**Многодисковый альбом: нумерация по томам + год в пути**
-```bash
-ymd --album-id 36526 -q 2 --path-pattern "{album_artist}/{year} - {album}/CD{disc_number}/{real_track_number_padded} - {title}"
-```
-
-**Обложка отдельным файлом, текст в теги**
-```bash
-ymd --album-id 30325160 --no-embed-cover --lyrics-format TEXT --cover-resolution original
-```
-
-**Максимальная совместимость тегов (старые плееры)**
-```bash
-ymd --album-id 36526 -q 2 --compatibility-level 1
-```
-FLAC не запрашивается ни при `-q 2`, ни при `-q 192/256/320`, MP3 получит теги ID3v2.3.
-
-**Отчёт фактических битрейтов скачанного (без сети и токена)**
-```bash
-ymd --dir D:\Music --recheck
-```
-
-**Прокси, паузы, таймаут, токен из `.env`**
-```bash
-ymd --album-id 41097326 -q 2 --proxy socks5://127.0.0.1:1080 --delay 1 --tries 4 --retry-delay 3
-```
-Токен при этом можно не передавать: он возьмётся из `./.env` или `~/.ymd/.env`.
 
 ---
 
-## 16. Что вошло в версию 0.0.4
+## Известные ограничения
 
-Версия собирает три этапа dобавок (UX, автоматизация, надёжность сети) и живой приёмки всех новых
-возможностей на реальном API. Тесты: **742** (включая интеграционные с настоящим FFmpeg), `mypy` и
-`ruff` — чисто; добавлен GitHub Actions CI (`ruff` + `mypy` + `pytest` на матрице
-Ubuntu/Windows × Python 3.10/3.12/3.14, на Linux с системным FFmpeg).
-
-**Автоматизация и пакетные прогоны**
-* `--download-archive FILE` — ID скачанных треков пишутся в текстовый архив (yt-dlp style); трек из
-  архива пропускается **до** любого обращения к API (проверка стоит в самом начале `download_track`,
-  до раскрытия `TrackShort`).
-* `--batch-file FILE` — файл с одной ссылкой на строку (UTF-8, `#` — комментарий, пустые строки
-  игнорируются); все ссылки обрабатываются последовательно **одним** `Client` (общие Keep-Alive,
-  кэш обложек и архив); ошибка одной ссылки логируется и не прерывает остальные; в конце —
-  `📦 ИТОГИ ПАКЕТА` и `rc=1`, если была хотя бы одна ошибка.
-* `--write-m3u` — после закачки рядом с файлами создаётся `.m3u8` (UTF-8, `#EXTM3U`, пары
-  `#EXTINF` + относительные пути через `/`) — готовый плейлист для любого плеера.
-* `--limit N` и `--reverse` — срез списка треков: `--reverse` разворачивает порядок, `--limit` берёт
-  первые N (удобно докачивать альбом «с хвоста»); работают в основных, dry-run и list-only режимах
-  и для каждой ссылки `--batch-file`.
-
-**Конфигурация**
-* Конфиг по умолчанию **`~/.ymd/config.ini`** (секция `[ymd]`, только `configparser` из стандартной
-  библиотеки): приоритет `CLI > config.ini > defaults`; явный путь — `--config PATH`, пропуск —
-  `--no-config`. Ключ `token` запрещён (WARN без вывода значения); источники в конфиге не задаются;
-  `--limit`/`--reverse` намеренно не поддерживаются в конфиге (раздел 3.4).
-
-**Режимы и UX**
-* `--dry-run` — печатает план (`⬇️ Скачал бы: …` + сводка `📋 ПЛАН`) без сетевых запросов на
-  скачивание и без записи на диск: целевые папки не создаются.
-* Прогресс-бар закачки: одна строка (проценты, МБ, скорость МБ/с) через `\r`, только в TTY;
-  стирается по завершении трека и при ошибке; `--no-progress` отключает полностью. Колбэк
-  `on_progress` встроен в потоковую закачку `stream_to`.
-* `--clear-cache` — очистить дисковый кэш обложек `~/.ymd/covers` и выйти (`rc=0`), либо очистить
-  перед закачкой вместе с источником; `.env` и `config.ini` не трогаются.
-
-**Сеть и надёжность**
-* Умный backoff на `429 Too Many Requests`: пауза по `Retry-After` сервера (секунды или HTTP-дата),
-  иначе экспоненциальная от `--retry-delay`; потолок `MAX_BACKOFF_DELAY = 60 c`; при `--retry-delay 0`
-  не спим вовсе. Обычные `5xx`/обрывы сохранляют фиксированный `--retry-delay`; `400/401/403/404`
-  по-прежнему не ретраятся.
-* Дисковый кэш обложек автоматически ограничивается (500 файлов / 100 МБ, вытеснение старых по mtime)
-  — папка `~/.ymd/covers` больше не растёт бесконечно.
-
-**Метаданные и отчёты**
-* Подкасты и аудиокниги из листинга артиста обогащаются полными данными (`client.tracks`/`client.albums`):
-  год, жанр и альбом больше не пустые там, где они есть в API.
-* Чужой keyword `likes` пробуется старый рабочий маршрут `…/playlists/3`; при неудаче — понятная
-  ошибка с подсказкой взять `lk.<uuid>`.
-* Обложка меньше запрошенного размера больше не выглядит «потерей качества»: печатается
-  предупреждение `у источника максимум NxN` (детект размера PNG/JPEG — чистый `struct`, без Pillow).
-* `--recheck` группирует lossy-битрейты по стандартной сетке (`64/65/66` → ~64); FLAC не округляется;
-  `--raw-bitrates` отключает округление и показывает точные значения из `mutagen`.
-* Понятная подсказка при ошибке `encraw`: установите extra `[crypto]` (`pip install "ymd[crypto]"`).
-
-**Проверено живыми прогонами (real API):** `--dry-run` альбома (план 12 путей, целевая папка не
-создана); `--download-archive` (скачал → ID в архиве → повторный прогон в другую папку — пропуск без
-`tracks_file_info`, папка не создана); `--reverse --limit 3 --write-m3u` (ровно 3 последних трека,
-`.m3u8` UTF-8 с 3 парами `#EXTINF`, все пути существуют); `--batch-file` с комментарием и битой
-ссылкой (`--dry-run`, читаемая ошибка, `📦 ИТОГИ ПАКЕТА`, `rc=1`); `--config` с `quality`/`no-progress`
-и приоритетом `-q 2` из CLI; теги подкастов через mutagen (`TDRC=2025`, `TCON` заполнены); `--recheck`
-vs `--raw-bitrates` (64 к сетке против точных 65); `--clear-cache` в изолированном HOME (кэш очищен,
-`.env` 0600 и `config.ini` целы).
-
-## 17. Что вошло в версию 0.0.3
-
-Версия собрана по итогам полного аудита кода и живой приёмки с реальным API:
-исправления дефектов, надёжность сети, производительность однопоточного прогона и полировка CLI.
-Тесты: **637** (включая интеграционные с настоящим FFmpeg), `mypy` и `ruff` — чисто.
-
-**Критические исправления**
-* `expand_short_tracks` сопоставляет `TrackShort.track_id` (`<id>:<album_id>`) с `Track.id` — раньше
-  «короткие» объекты из плейлистов и «Мне нравится» не находились в словаре полных треков, и треки
-  скачивались без метаданных (или не скачивались вовсе).
-* FFmpeg 8.x больше не падает при записи в промежуточный `.part`: контейнер задаётся явно
-  (`-f mp3|flac|ipod|mp4`, таблица `FFMPEG_MUXERS`) — иначе `-q 2` и `-q 320` давали
-  `Error initializing the muxer …: Invalid argument`.
-* Конвертация «на месте» (MP3 → MP3 другого битрейта, вход и выход — один файл) больше не удаляет
-  исходный файл: успех FFmpeg проверяется по признаку «файл создан сейчас», а не только по коду 0.
-* Коллизия имени при конвертации: повторный запуск без `--skip-existing`/`--overwrite` больше не
-  оставляет рядом «сырой» контейнер (`.mp4`) — файл получает суффикс ` (1)` и печатается
-  `⚠️ Совпадение имён`; чужие файлы по-прежнему не затираются.
-* Сетевые сбои и ошибки авторизации не маскируются под «трек недоступен»: прогон завершается с
-  кодом `1`, а не с `0` (`select_download_info` пробрасывает `NetworkError`/`UnauthorizedError`).
-* `Ctrl+C` не оставляет мусора: `.part` и недописанные выходные файлы удаляются и при `OSError`,
-  и при `KeyboardInterrupt` (в том числе внутри FFmpeg).
-
-**Сеть, безопасность, производительность**
-* Класс `ConfiguredRequest` (подкласс `Request` из библиотеки) вместо подмены `_request_wrapper`:
-  `--proxy`, `--timeout` и `--no-check-certificate` действуют на все запросы, включая Device Flow
-  (OAuth) и fallback-маршруты; ретраи не применяются к `400/401/403/404`.
-* HTTP Keep-Alive: все запросы идут через один `requests.Session` (для альбома из 20 треков — один
-  TLS-хендшейк вместо двадцати), закачка аудио пишется на диск потоково (`stream_to`), а не целиком
-  в память.
-* `--skip-existing` без сетевых запросов и без `O(N²)` обходов каталога: содержимое папок кэшируется,
-  имя целевого файла считается заранее, если шаблон не зависит от `{bitrate}`/`{extension}`.
-* Обложки кэшируются в памяти (LRU на 12 записей) — при альбоме с одной обложкой на весь релиз
-  она скачивается один раз.
-* `.env` создаётся с правами `0600`, читается с поддержкой UTF-8 BOM; OAuth-токен не попадает ни в
-  stdout, ни в stderr, ни в отчёты, ни в `--debug` traceback.
-
-**Качество и битрейты**
-* `bitrate = 0` от API (lossless-поток) больше не «схлопывается» в 128 kbps: берётся стандартное
-  качество; битрейт источника ниже сетки (например 100) сохраняется как есть, без апскейла.
-* `--recheck` проверяет все форматы программы (`.mp3`, `.m4a`, `.mp4`, `.flac`) через `mutagen`,
-  файлы без определённого битрейта и файлы, которые не удалось прочитать, попадают в отдельные
-  строки отчёта.
-
-**CLI и справки**
-* Первая строка любого вывода справки — баннер `YMD (v0.0.3) — Download tracks, albums, artists and
-  playlists from Yandex Music.` с разделителем: и для `ymd -h`, и для запуска без аргументов
-  (там, где argparse печатает `usage:` в stderr).
-* Ровная правая колонка описаний в `ymd -h` (`max_help_position=42`, ширина по терминалу): даже
-  `-q, --quality {0,1,2,192,256,320}` и `--cover-resolution original|N` остаются в одной строке со
-  своим описанием; в конце справки — блок `examples:` с готовыми командами.
-* Предупреждение об отсутствии FFmpeg печатается **в шапке запуска**, до первой закачки (для `-q 2`,
-  `-q 192/256/320` и `--force-mp3`), с командами установки: `winget install Gyan.FFmpeg` /
-  `scoop install ffmpeg` (Windows), `sudo apt update && sudo apt install -y ffmpeg` (Debian/Ubuntu),
-  `brew install ffmpeg` (macOS). Прогон не прерывается: файлы сохраняются в нативном формате.
-  Для `-q 0`/`-q 1` без `--force-mp3`, при `--list-only` и при самостоятельном `--recheck`
-  предупреждения нет.
-* `--track-id`, `--album-id`, `--artist-id` проверяются как положительные целые (раньше `--track-id -5`
-  уезжал в API).
-* Несуществующие ID дают читаемую ошибку (`Альбом не найден: 999999999999`) вместо сырого словаря API
-  `{'name': 'validate', 'message': 'Parameters requirements are not met'}`.
-* `--list-only --save-unavailable` пишет список недоступных треков по флагам API; `--only-music` и
-  `--stick-to-artist` больше не обрезают прямой источник «альбом».
-
-**Разрешение ссылок и пагинация**
-* Исправлен разбор ссылок вида `…/album/<id>/track/<id>` и `…/track/from/…`, распознавание
-  автоплейлистов `ar.<uuid>`, поиск плейлиста «Мне нравится» по UUID (раньше UUID мог случайно
-  совпасть с подстрокой названия).
-* Пагинация (треки артиста, подкасты артиста, альбомы артиста) останавливается и по короткой
-  странице, если API не вернул `pager.total` — раньше последние записи могли теряться.
-* HTML-fallback для плейлистов идёт через настроенный клиент, то есть уважает прокси, таймаут и
-  проверку сертификата.
-
-**Прочее**
-* Удалён мёртвый модуль `core/formats.py` (его логика дублировалась в `core/quality.py`).
-* Добавлены интеграционные тесты с настоящим FFmpeg (ремукс FLAC-в-MP4, транскод M4A/FLAC → MP3,
-  смена битрейта MP3 на месте); без FFmpeg они пропускаются.
-* Живая приёмка релиза: матрица качества, треки без FLAC, повторные запуски и коллизии,
-  многодисковые альбомы, подкасты, фильтры, приватные и битые ссылки, `--recheck`.
-
-## 18. Что вошло в версию 0.0.2
-
-**Логика качества (переписано ядро `core/quality.py`)**
-* `-q 192/256/320` теперь **всегда проверяют FLAC**: запрос потока идёт с `quality=lossless` и кодеком `flac`. Есть FLAC → lossless-поток скачивается и перекодируется FFmpeg в **чистый MP3 запрошенного битрейта (CBR)**. Нет FLAC → прежнее правило `min(запрошенный, источник)`.
-* `-q 2` без FLAC больше **не оставляет сырой `.m4a`**: lossy-поток обязательно конвертируется в `.mp3` с битрейтом источника (например `AAC 256 → MP3 256kbps`).
-* `-q 0` и `-q 1` не изменились: родной `.m4a` (AAC 64 / 192), FLAC не опрашивается; `--force-mp3` по-прежнему гоняет их в MP3 CBR 64/192.
-* Если источником уже является MP3/bitrate, равный запрошенному, FFmpeg не вызывается вовсе (файл сохраняется как есть).
-* Выбор потока вынесен в `core/quality.py` (`select_download_info` → `(download_info, ConversionPlan)`); `ConversionPlan` описывает целевой кодек, битрейт, режим (транскодирование / ремукс / stream copy) и тексты для лога.
-* FFmpeg при транскодировании логирует команду человека-читателю (`[FFmpeg] Транскодирование: FLAC -> MP3 320kbps CBR`) и переносит теги исходника (`-map_metadata 0`); итоговые теги всё равно пишет `metadata/tags.py`.
-* `--compatibility-level 1` усилен: FLAC **не запрашивается ни в каком режиме** (ни `-q 2`, ни `-q 192/256/320`), плюс двойная защита — если API всё равно вернул lossless-поток, он игнорируется с предупреждением.
-* Шапка запуска печатает **фактическое** качество: `Качество: -q 320 → MP3 320kbps CBR (FLAC проверяется; без FLAC — не выше источника)` — с учётом `--force-mp3` и `--compatibility-level`. Это страховка от тихой потери флага `-q` (реальный случай: ссылка с `&` без кавычек в cmd → запуск с `-q 0`, и вместо MP3 320 получился AAC 64 `.m4a`). Реализация: `core/quality.py:mode_description`; в `--recheck` без источника строки нет.
-
-**Проверено живыми прогонами** (acceptance-наборы задачи):
-* трек с FLAC `album/16554671/track/81924969`: `-q 320` → lossless скачан и перекодирован в MP3 **ровно 320000 бит/с** (mutagen); `-q 2` → `.flac` (ремукс);
-* трек без FLAC `album/36526/track/361165` (AAC 192): `-q 320` → MP3 **192000 бит/с** (апскейла нет); `-q 2` → обязательный `.mp3` 192000 бит/с с полными тегами;
-* `--compatibility-level 1`: при `-q 320` и при `-q 2` FLAC проигнорирован, на диске MP3 256000 бит/с с тегами **ID3v2.3**.
-
-**Контекстные шаблоны сохранения (`--path-pattern`)**
-* Если `--path-pattern` **не передан**, шаблон выбирается автоматически по типу распознанного источника — таблица в разделе 7. Реализация: `filesystem/paths.py` (`SourceType`, `DEFAULT_PATTERNS`, `select_default_pattern`) + `cli/main.py`; прежний единый шаблон-константа из `config.py` убран.
-* Тип источника определяет `api/resolver.py` (`LinkResolver.resolve_source` → `ResolvedSource(source, source_type, playlist_title)`): трек, альбом, дискография артиста, треки артиста, подкасты артиста, плейлист.
-* Добавлены маршруты `…/artist/<id>/tracks` (пагинация `GET /artists/<id>/tracks`) и `…/artist/<id>/podcasts` (у API отдельного маршрута подкастов нет — берутся релизы артиста с `meta_type == 'podcast'`); автоплейлист `ar.<uuid>` относится к «трекам артиста».
-* Новый плейсхолдер **`{playlist}`** — оригинальное название плейлиста из Яндекс Музыки (`playlist.title`, при пустом — `Плейлист`). Вне плейлистов он пустой, пустые сегменты пути схлопываются, поэтому пустой папки не появляется.
-* В консоли всегда печатается, какой шаблон действует: `Шаблон пути выбран по типу источника (альбом): …` или `Шаблон пути (указан пользователем): …`.
-* Проверено живыми прогонами: одиночный трек без шаблона лёг **прямо в `--dir`** без промежуточных папок; плейлист — в папку `Детский треш` (оригинальное имя из API); `…/artist/23098383/podcasts` и `…/artist/47/tracks` распознаны как «подкасты артиста»/«треки артиста» с шаблоном `{artists}/{artists} - {title}` (112 и 80 треков).
-
-**Установка и документация**
-* В README добавлен раздел **2.6 «Установка из GitHub»**: `pip`/`pipx` + `git+https://github.com/ytd-dev/ytd.git`, варианты с тегом (`@v0.0.2`), веткой (`@main`) и коммитом, extra `proxy`, обновление и проверка версии после установки. Репозиторий лежит в той же раскладке (`pyproject.toml` + пакет `ymd/` в корне), поэтому `#subdirectory=` не нужен.
-* Быстрый старт (раздел 1) теперь начинается с установки из GitHub, в требованиях (раздел 2.1) отдельной строкой указан `git` для этого способа.
-* Раздел 5 дополнен предупреждением про кавычки: в cmd/bash `&` в ссылке делит командную строку пополам, и запуск уходит вообще без `-q` (в PowerShell неэкранированный `&` делает строку неразбираемой). Раздел 6 показывает, где видеть фактическое качество (`Качество: …` в шапке).
-
----
-
-## 19. Что вошло в версию 0.0.1
-
-**CLI и вывод**
-* Ключи `-v` / `--version`: печать `ymd 0.0.1` и выход с кодом `0`; версия также видна в описании `--help` (`YMD (v0.0.1) — …`) и в шапке консоли при каждом запуске — `Загрузчик треков Yandex Music (ymd v0.0.1)`.
-* В отчёте `--list-only` строки треков пишутся без ведущих отступов: `Артист - Название`, недоступные — `🚫 … (НЕДОСТУПЕН)`.
-* В подсказке device flow теперь показаны оба адреса подтверждения: рабочий `verification_url` (обычно `https://ya.ru/device`) и прямой `https://oauth.yandex.ru/device`.
-
-**Безопасность файловой системы**
-* `--overwrite` и защита от случайной перезаписи: FFmpeg вызывается с `-y` только при явном `--overwrite`, иначе с `-n`; при конфликте имён создаётся `файл (1).mp3`.
-* Успех конвертации засчитывается только если целевой файл реально создан/перезаписан в этом запуске (FFmpeg 9.x возвращает код 0, ничего не записав, — это больше не считается успехом). Исходный файл при неудаче сохраняется.
-* Скачивание идёт во временный `.part` с последующим переименованием: оборванная загрузка не оставляет файл «готовым» и не мешает докачке; `.part` удаляются при ошибке.
-* `--skip-existing` проверяет именно целевой каталог трека (по расширениям `.mp3/.m4a/.flac/.mp4`), а не всё дерево загрузки.
-
-**Сеть**
-* `404 / 400 / 401·403` больше не ретраятся по 20 раз — прогон сразу завершается внятной ошибкой; сетевые сбои, таймауты и `429` по-прежнему повторяются.
-* Валидация числовых параметров CLI (`--timeout` и др.): `0` и отрицательные значения отвергаются с кодом `2`.
-
-**Теги и обложки**
-* `--compatibility-level 1` теперь влияет и на контейнер (без FLAC), и на теги MP3 (**ID3v2.3** вместо v2.4).
-* Нет дублей метаданных: перед записью в MP3 снимаются старые `USLT`/`APIC`, в FLAC — старые вложенные изображения.
-* MIME-тип обложки определяется по содержимому байтов, корректно в том числе при загрузке из кэша `~/.ymd/covers`.
-* Ссылка на трек в тегах (`WOAF` / `©cmt` / `comment`) работает во всех форматах; год ищется по цепочке `album.year → release_date → track.pub_date` (подкасты больше не остаются без года там, где он есть в API); номера трека/диска в MP4 пишутся целыми числами.
-
-**Токен и конфигурация**
-* Поиск токена: `--token` → `YANDEX_MUSIC_TOKEN` → `.env` (`./.env`, затем `~/.ymd/.env`) → device flow.
-* Device flow **автосохраняет** токен в `~/.ymd/.env` (с правами `0600` на POSIX), повторный вход не нужен; `.env` добавлен в `.gitignore`.
-* Парсинг `.env` — только стандартная библиотека, новых зависимостей у проекта нет. Файл, сохранённый в UTF-8 с BOM (Блокнот, PowerShell 5.1), читается корректно: BOM снимается при чтении, строка `YANDEX_MUSIC_TOKEN=` распознаётся, дубликаты при автосохранении не появляются.
-
-**Источники**
-* Корректное разрешение ссылок `lk.<uuid>`, `ar.<uuid>`, UUID, старого формата `users/<login>/playlists/<kind>` и keyword `likes`; чужой `likes` — явная ошибка вместо подмены своими лайками.
-
----
-
-## 20. Известные ограничения
-
-Критических (неработоспособность, порча или некорректное скачивание файлов) **нет**. Открытые:
-
-| Ограничение | Влияние | Статус / что делать |
+| Ограничение | Влияние | Как обойти / пояснение |
 |---|---|---|
-| `--recheck` читает битрейты через `mutagen`, а не через `ffprobe` | для MP4/FLAC `mutagen` иногда не возвращает битрейт — такие файлы попадают в строку «битрейт не определён» | поведение намеренное: проверка битрейтов не должна требовать установленного FFmpeg |
-| Без FFmpeg режимы, где план требует конвертацию (`-q 2` без FLAC, `-q 192/256/320` не из нативного MP3 своего битрейта), оставляют файл в нативном формате (например `.m4a`) | в этих режимах без FFmpeg «гарантия MP3» не выполняется | поведение намеренное и зафиксировано контрактом (прогон не прерывается, файл остаётся играющим); установите FFmpeg, если нужен именно MP3 |
-| Свои лайки по разным маршрутам (`…/playlists/3` и `likes`) могут немного различаться по составу | две корректные ссылки дают слегка разный результат | особенность API; зафиксировано в документации (раздел 5) |
-| `--force-mp3` без FFmpeg — только предупреждение | файл остаётся `.m4a` | поведение намеренное (прогон не прерывается) |
-| `--list-only` не применяет `--path-pattern` | в файл всегда пишется `Артист — Название`, раскладку каталогов заранее не проверить | поведение намеренное; для проверки раскладки есть `--dry-run` (печатает те же пути, что и закачка) |
-| MP3 по умолчанию пишется с ID3v2.4 | очень старые плееры и авто могут не увидеть часть тегов | использовать `--compatibility-level 1` |
-
-Не является недостатками: `.mp3` у подкастов без AAC-потока; «уменьшенная» обложка при родном размере меньше запрошенного; фактический VBR-битрейт ниже заявленного для AAC; пустые тексты там, где их нет в API; укороченный путь при пустых `{year}`/`{disc_number}`; код возврата `1` на мёртвых ссылках.
+| `--recheck` читает битрейты через `mutagen`, без `ffprobe` | для части MP4/FLAC битрейт может не определяться | намеренное решение, чтобы режим работал без FFmpeg; такие файлы выводятся отдельной строкой |
+| Отсутствие FFmpeg в режимах `-q 2`, `-q 192/256/320` и `--force-mp3` | файл сохраняется в нативном формате (например `.m4a`) с предупреждением | прогон не прерывается; установите FFmpeg, если нужен гарантированный MP3/FLAC |
+| Расхождение состава между `.../playlists/3` и `likes` у одного аккаунта | два корректных маршрута могут отдавать слегка разный список | особенность API Яндекс Музыки |
+| `--list-only` не применяет `--path-pattern` | в файл всегда пишется `Артист - Название` | для предпросмотра итоговых путей используйте `--dry-run` |
+| MP3 по умолчанию сохраняется с ID3v2.4 | старые автомагнитолы и плееры могут не читать часть тегов | используйте `--compatibility-level 1` (ID3v2.3) |
 
 ---
 
-## ⚠️ Отказ от ответственности / Disclaimer
+## История изменений
 
-* Данный проект является **исследовательской разработкой и создан исключительно в ознакомительных, образовательных и исследовательских целях** (Proof of Concept).
-* Автор проекта не преследует целей нарушения авторских прав, не извлекает коммерческой выгоды и не распространяет объекты интеллектуальной собственности. Все права на аудиоматериалы, товарные знаки, обложки и метаданные принадлежат их законным владельцам и сервису Яндекс Музыка.
-* Программа использует стороннюю библиотеку взаимодействия с API и стандартные механизмы авторизации Яндекс ID (OAuth2 Device Flow), действуя от имени конечного пользователя и требуя наличия действующего персонального аккаунта и активной подписки.
-* Пользователь несёт единоличную ответственность за соблюдение законодательства об авторском праве своей юрисдикции и условий использования сервиса Яндекс Музыка. Запрещается использование утилиты для массового распространения контента, коммерческого использования или любых действий, нарушающих правила платформы.
-* Программное обеспечение предоставляется по принципу **«как есть» (AS IS)**, без каких-либо явных или подразумеваемых гарантий, включая гарантии работоспособности, совместимости или пригодности для конкретных целей. Автор не несёт ответственности за возможные блокировки учётных записей, прекращение доступа к сервису, потерю данных или любой сопутствующий ущерб, возникший в результате использования данной программы.
+### Версия 0.0.4
+
+**Поддержка API и зависимостей**
+* Обновлена минимальная версия библиотеки до `yandex-music>=3.2.3`: поддержаны актуальные модели API (`Album`, `Artist`, `Playlist`, `Track`, `TracksList`), необязательные поля (`Playlist.cover` и др.) и устранены предупреждения о неизвестных полях и опечатке `playlistAbsense`.
+* Поддержка `socks5://` теперь работает из коробки (зависимость `PySocks` подтягивается автоматически через `requests[socks]`).
+* Добавлен опциональный extra `[crypto]` (`cryptography>=41.0`) и понятная подсказка при попытке загрузки зашифрованных потоков `encraw`.
+
+**Синхронизация и автоматизация**
+* `--download-archive FILE` - текстовый архив скачанных ID треков с пропуском до обращения к API.
+* `--batch-file FILE` - пакетная обработка файла со ссылками (поддержка UTF-8 BOM и `#`-комментариев) через единый HTTP-клиент и с общей статистикой.
+* `--write-m3u` - автоматическое создание `.m3u8` плейлиста (UTF-8, `#EXTM3U`/`#EXTINF`, относительные пути через `/`).
+* `~/.ymd/config.ini` (`--config`, `--no-config`) - конфиг по умолчанию на стандартном `configparser` с приоритетом `CLI > config.ini > defaults` и защитой от хранения токена в конфиге.
+* `--limit N` и `--reverse` - выборка нужного количества треков в прямом или обратном порядке.
+
+**UX, метаданные и надежность**
+* `--dry-run` - предпросмотр итоговых путей, пропусков и недоступных треков без скачивания и создания папок.
+* Компактный прогресс-бар в интерактивном терминале (`МБ`, `%`, скорость) с флагом `--no-progress`.
+* Умный backoff на `429 Too Many Requests`: обработка заголовка `Retry-After` или экспоненциальная пауза до 60 с.
+* Автоматическое ограничение дискового кэша обложек `~/.ymd/covers` (500 файлов / 100 МБ по `mtime`) и флаг `--clear-cache`.
+* Обогащение метаданных (`year`, `genre`, альбом) для подкастов и аудиокниг из листинга артиста.
+* Фоллбэк для чужого `users/<login>/playlists/likes` на маршрут `.../playlists/3`.
+* Предупреждение о родном размере обложки (`у источника максимум WxH`) через разбор заголовков PNG/JPEG без Pillow.
+* Округление lossy-битрейтов к стандартной сетке в `--recheck` и флаг `--raw-bitrates` для точных значений.
+* Настроен GitHub Actions CI (`ruff`, `mypy`, `pytest` на Ubuntu и Windows для Python 3.10 / 3.12 / 3.14; 742 теста).
+
+### Версия 0.0.3
+
+**Исправления ошибок**
+* Исправлено пакетное раскрытие коротких треков (`TrackShort`) в плейлистах и "Мне нравится": ID корректно сопоставляются по числовому ключу без лишних одиночных запросов.
+* Исправлена совместимость с FFmpeg 8.x при записи в промежуточный `.part` (контейнер передается явно через `-f`).
+* Исправлена конвертация MP3 в MP3 "на месте" (входной файл больше не удаляется вместо результата) и обработка коллизий имен при конвертации.
+* Сетевые сбои и ошибки авторизации больше не маскируются под статус "трек недоступен".
+* Временные `.part` и недописанные файлы гарантированно удаляются при ошибках ФС и прерывании по `Ctrl+C`.
+
+**Производительность и сеть**
+* Внедрен `ConfiguredRequest` с единой `requests.Session` (HTTP Keep-Alive), потоковой записью аудио чанками и применением `--proxy`/`--timeout`/`--no-check-certificate` ко всем запросам, включая Device Flow.
+* Ускорен `--skip-existing`: кэширование списков каталогов и ранняя проверка до обращения к API.
+* Внедрен LRU-кэш обложек в памяти (12 записей), права `0600` для `.env` и полное исключение токена из вывода.
+* `--recheck` расширен на все поддерживаемые форматы (`.mp3`, `.m4a`, `.mp4`, `.flac`).
+
+**CLI и разбор ссылок**
+* Обновлена справка CLI: баннер с версией, выровненные колонки описаний и блок примеров; предупреждение об отсутствии FFmpeg выводится один раз в шапке запуска.
+* Добавлена валидация ID и читаемые сообщения об ошибках для несуществующих треков, альбомов и артистов.
+* Улучшен разбор ссылок (`/album/<id>/track/<id>`, `/track/from/...`, `ar.<uuid>`) и пагинация при отсутствии `pager.total`.
+* Удален неиспользуемый модуль `core/formats.py`, добавлены интеграционные тесты с FFmpeg (всего 637 тестов).
+
+### Версия 0.0.2
+
+* **Переработана логика качества:** `-q 192/256/320` проверяют наличие FLAC и кодируют MP3 CBR из lossless (для lossy - без апскейла); `-q 2` без FLAC обязательно конвертирует поток в MP3 вместо `.m4a`; усилен `--compatibility-level 1`; фактический режим качества выводится в шапке запуска.
+* **Контекстные шаблоны путей:** автоматический выбор `--path-pattern` по типу источника, добавлен плейсхолдер `{playlist}`, поддержаны маршруты `/artist/<id>/tracks`, `/artist/<id>/podcasts` и `ar.<uuid>`.
+* **Установка:** добавлена и документирована установка напрямую из GitHub через `pip`/`pipx`.
+
+### Версия 0.0.1
+
+* Первый публичный релиз консольного загрузчика с поддержкой треков, альбомов, дискографий и плейлистов (`lk.<uuid>`, `ar.<uuid>`, UUID, `likes` и старый числовой формат).
+* Безопасная запись через `.part`, защита от перезаписи (`--overwrite`, `--skip-existing`, уникальные суффиксы) и корректная обработка статусов FFmpeg.
+* Device Flow с автосохранением токена в `~/.ymd/.env` (поддержка UTF-8 BOM, без внешних библиотек).
+* Запись тегов ID3v2.4/v2.3, MP4 и FLAC без дублей кадров и обложек, определение MIME по байтам, ссылка на трек в тегах.
+* Валидация параметров CLI и отказ от повторов при ошибках `400/401/403/404`.
+
+---
+
+## Отказ от ответственности
+
+* Проект создан исключительно в ознакомительных, образовательных и исследовательских целях (Proof of Concept).
+* Автор не преследует целей нарушения авторских прав, не извлекает коммерческой выгоды и не распространяет объекты интеллектуальной собственности. Все права на аудиоматериалы, обложки, метаданные и товарные знаки принадлежат их законным владельцам и сервису Яндекс Музыка.
+* Программа использует стороннюю библиотеку API и стандартную авторизацию Яндекс ID (OAuth2 Device Flow), действуя от имени пользователя при наличии его персонального аккаунта и активной подписки.
+* Пользователь несет единоличную ответственность за соблюдение законодательства об авторском праве и условий использования сервиса Яндекс Музыка.
+* Программное обеспечение предоставляется "как есть" (AS IS), без каких-либо гарантий. Автор не несет ответственности за блокировки аккаунтов, потерю данных или любой сопутствующий ущерб.
