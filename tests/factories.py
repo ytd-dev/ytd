@@ -436,3 +436,22 @@ def write_bytes(path: Path, data: bytes) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     return path
+
+
+def fake_ffmpeg_binary(directory: Path) -> str:
+    """
+    Путь к «исполняемому» ffmpeg-пустышке для офлайн-тестов.
+
+    _resolve_binary проверяет явный путь как is_file() + os.access(X_OK):
+    достаточно пустого файла (на Windows os.access(X_OK) сводится к проверке
+    существования, расширение .exe не требуется; на POSIX нужен бит исполнения).
+    Процесс в таких тестах всё равно мокается (FakeFFmpeg), содержимое не важно.
+    Пустышка убирает зависимость тестов от реального ffmpeg в PATH: на машине
+    без ffmpeg в PATH голый AudioConverter(ffmpeg_path="ffmpeg") через
+    shutil.which() получил бы None и конвертация «молча» не запустилась бы.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    binary = directory / "ffmpeg"
+    binary.write_bytes(b"")
+    binary.chmod(0o755)
+    return str(binary)

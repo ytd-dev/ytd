@@ -14,7 +14,14 @@ from typing import Any
 
 import pytest
 import requests
-from factories import FakeClient, flac_bytes, make_config, mp3_bytes, write_bytes
+from factories import (
+    FakeClient,
+    fake_ffmpeg_binary,
+    flac_bytes,
+    make_config,
+    mp3_bytes,
+    write_bytes,
+)
 
 from ymd.config import AppConfig
 from ymd.core.converter import AudioConverter
@@ -106,7 +113,7 @@ def downloader_for(fake_client: FakeClient, tmp_path: Path) -> Callable[..., Tra
             config,
             cover_downloader=CoverDownloader(fake_client, cache_dir=tmp_path / "covers"),
             lyrics_downloader=LyricsDownloader(fake_client),
-            converter=AudioConverter(ffmpeg_path="ffmpeg"),
+            converter=AudioConverter(ffmpeg_path=fake_ffmpeg_binary(tmp_path / "bin")),
         )
 
     return factory

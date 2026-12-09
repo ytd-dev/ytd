@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from factories import fake_ffmpeg_binary
 
 from ymd.core.converter import AudioConverter, ffmpeg_missing_message
 from ymd.core.quality import ConversionPlan
@@ -174,8 +175,8 @@ def test_ffmpeg_missing(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "ffmpeg не найден" in str(exc.value)
 
 
-def test_ensure_ffmpeg_ok() -> None:
-    AudioConverter(ffmpeg_path="ffmpeg").ensure_ffmpeg()
+def test_ensure_ffmpeg_ok(tmp_path: Path) -> None:
+    AudioConverter(ffmpeg_path=fake_ffmpeg_binary(tmp_path)).ensure_ffmpeg()
 
 
 # --------------------------------------------------------------------------- #
@@ -736,8 +737,10 @@ def test_warn_ffmpeg_missing_reports_and_prints(
     assert "ffmpeg не найден" in capsys.readouterr().out
 
 
-def test_warn_ffmpeg_missing_silent_when_available(capsys: pytest.CaptureFixture[str]) -> None:
-    conv = AudioConverter(ffmpeg_path="ffmpeg")
+def test_warn_ffmpeg_missing_silent_when_available(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    conv = AudioConverter(ffmpeg_path=fake_ffmpeg_binary(tmp_path))
 
     assert conv.warn_ffmpeg_missing() is False
     assert capsys.readouterr().out == ""

@@ -15,6 +15,7 @@ import yandex_music.exceptions
 from factories import (
     FakeClient,
     FakeRequest,
+    fake_ffmpeg_binary,
     make_album,
     make_config,
     make_file_info,
@@ -63,7 +64,7 @@ def make_dl(client: FakeClient, out_dir: Path, cache_dir: Path, **overrides: Any
         config,
         cover_downloader=CoverDownloader(client, cache_dir=cache_dir),
         lyrics_downloader=LyricsDownloader(client),
-        converter=AudioConverter(ffmpeg_path="ffmpeg"),
+        converter=AudioConverter(ffmpeg_path=fake_ffmpeg_binary(out_dir.parent / "bin")),
     )
 
 

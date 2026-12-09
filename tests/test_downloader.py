@@ -16,6 +16,7 @@ import pytest
 from factories import (
     FakeClient,
     FakeRequest,
+    fake_ffmpeg_binary,
     jpeg_bytes,
     make_album,
     make_artist,
@@ -96,7 +97,7 @@ def make_downloader(
         config,
         cover_downloader=CoverDownloader(client, cache_dir=cache_dir),
         lyrics_downloader=LyricsDownloader(client),
-        converter=AudioConverter(ffmpeg_path="ffmpeg"),
+        converter=AudioConverter(ffmpeg_path=fake_ffmpeg_binary(out_dir.parent / "bin")),
     )
 
 
