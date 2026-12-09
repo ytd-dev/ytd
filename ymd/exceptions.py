@@ -16,10 +16,6 @@ class AuthenticationError(APIError):
     """Ошибка авторизации."""
 
 
-class RateLimitError(APIError):
-    """Превышение лимита запросов."""
-
-
 # Ошибки разрешения
 class ResolveError(YandexMusicError):
     """Ошибка при разрешении ссылки или ID."""

@@ -81,17 +81,21 @@ class TagWriter:
                 (иногда от 0), поэтому для тегов trkn/TRCK/tracknumber предпочтителен
                 сквозной номер, посчитанный по volumes релиза.
         """
-        album = track.albums[0] if track.albums else None
+        # getattr() вместо прямого track.albums/track.artists: функцию вызывают
+        # и для кратких объектов трека (TrackShort без albums/artists) —
+        # AttributeError здесь уронил бы весь прогон вместо «трек без тегов».
+        albums = getattr(track, "albums", None) or []
+        album = albums[0] if albums else None
 
         # Пустые/None имена отбрасываем: иначе в TPE1 попадает '' или 'None' вместо
         # отсутствующего тега.
-        artists = (
-            [a.name for a in track.artists if getattr(a, "name", None)] if track.artists else []
-        )
+        track_artists = getattr(track, "artists", None) or []
+        artists = [a.name for a in track_artists if getattr(a, "name", None)]
         # Исполнитель альбома — только если реально известен у альбома
+        album_artists_list = getattr(album, "artists", None) if album else None
         album_artists = (
-            [a.name for a in album.artists if getattr(a, "name", None)]
-            if album and album.artists
+            [a.name for a in album_artists_list if getattr(a, "name", None)]
+            if album_artists_list
             else []
         )
 
@@ -134,18 +138,20 @@ class TagWriter:
             genre = genre[0] if genre else None
 
         return {
-            "title": track.title or "Unknown Title",
+            "title": getattr(track, "title", None) or "Unknown Title",
             "artists": artists,
             "album_artists": album_artists,
-            "album_title": album.title if album else "Unknown Album",
+            "album_title": getattr(album, "title", None) or "Unknown Album"
+            if album
+            else "Unknown Album",
             "track_number": track_number,
             "real_track_number": position_index,
             "disc_number": disc_number,
             "year": year,
             "genre": genre,
-            "track_id": track.id,
-            "album_id": album.id if album else None,
-            "url": f"https://music.yandex.ru/track/{track.id}",
+            "track_id": getattr(track, "id", None),
+            "album_id": getattr(album, "id", None) if album else None,
+            "url": f"https://music.yandex.ru/track/{getattr(track, 'id', '?')}",
         }
 
     def _write_mp3_tags(
@@ -287,7 +293,10 @@ class TagWriter:
 
         audio["\xa9nam"] = info["title"]
         audio["\xa9alb"] = info["album_title"]
-        audio["\xa9ART"] = info["artists"]
+        # Как в MP3 (TPE1) и FLAC: пустой список исполнителей не пишем —
+        # пустой \xa9ART плееры показывают как «Unknown»-заглушку вместо отсутствия тега.
+        if info["artists"]:
+            audio["\xa9ART"] = info["artists"]
         if info["album_artists"]:
             audio["aART"] = info["album_artists"]
 

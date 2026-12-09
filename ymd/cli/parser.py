@@ -201,6 +201,16 @@ _CONFIG_SOURCE_KEYS = frozenset(
     {"url", "track-id", "album-id", "artist-id", "playlist-id", "batch-file"}
 )
 
+# Опциональные строковые ключи config.ini: пустое значение ('key =')
+# эквивалентен отсутствию ключа — пустой --path-pattern ломал бы форматирование
+# путей, пустой --proxy — сетевые запросы, пустой --download-archive — запись архива.
+_OPTIONAL_EMPTY_KEYS = frozenset({"path_pattern", "proxy", "download_archive"})
+
+# Флаги, которые печатают справку/версию и завершают процесс: config.ini для
+# них не загружается — сломанный или отсутствующий конфиг не должен мешать
+# посмотреть '--help' (parser.error завершился бы с кодом 2 вместо справки).
+_EXIT_EARLY_FLAGS = frozenset({"-h", "--help", "-v", "--version"})
+
 # Поддерживаемые ключи config.ini (секция [ymd]): ключ (дефисы или
 # подчёркивания) -> (имя argparse dest, обработчик значения). Обработчик:
 # строка 'flag'/'str' — простой разбор, иначе — функция-валидатор CLI.
@@ -727,11 +737,16 @@ def _load_config_file(path: Path, parser: argparse.ArgumentParser) -> dict[str, 
     """
     cp = configparser.ConfigParser(interpolation=None)
     try:
-        # utf-8-sig: файл из Блокнота может иметь BOM; interpolation=None —
-        # URL прокси с '%' не должен ломать разбор
-        cp.read(path, encoding="utf-8-sig")
-    except (OSError, configparser.Error, UnicodeDecodeError) as e:
+        # Явное открытие вместо cp.read(): read() МОЛЧА пропускает нечитаемый
+        # файл (права доступа), и пользователь остался бы в уверенности, что
+        # конфиг применён. utf-8-sig: файл из Блокнота может иметь BOM;
+        # interpolation=None — URL прокси с '%' не должен ломать разбор.
+        with path.open(encoding="utf-8-sig") as handle:
+            cp.read_file(handle)
+    except OSError as e:
         parser.error(f"не удалось прочитать конфиг {path}: {e}")
+    except (configparser.Error, UnicodeDecodeError) as e:
+        parser.error(f"не удалось разобрать конфиг {path}: {e}")
     if not cp.has_section("ymd"):
         return {}
 
@@ -759,7 +774,19 @@ def _load_config_file(path: Path, parser: argparse.ArgumentParser) -> dict[str, 
             if kind == "flag":
                 values[dest] = _config_bool(name, raw)
             elif kind == "str":
-                values[dest] = str(raw)
+                value = str(raw)
+                if dest == "dir" and not value.strip():
+                    # Пустой --dir ломал бы все пути: файлы легли бы в каталог
+                    # с пустым именем. Это не опциональный ключ — ошибка.
+                    parser.error(
+                        f"ключ 'dir' в конфиге {path}: пустое значение — укажите "
+                        "каталог или уберите ключ"
+                    )
+                if dest in _OPTIONAL_EMPTY_KEYS and not value.strip():
+                    # Пустое значение опционального ключа — как если бы ключа не было
+                    values[dest] = None
+                else:
+                    values[dest] = value
             else:
                 values[dest] = kind(str(raw))
         except argparse.ArgumentTypeError as e:
@@ -770,12 +797,19 @@ def _load_config_file(path: Path, parser: argparse.ArgumentParser) -> dict[str, 
 def _resolve_config_path(argv: Sequence[str], parser: argparse.ArgumentParser) -> Path | None:
     """Путь к config.ini по --config/--no-config или None (файла нет вовсе)."""
     config_path, no_config = _prescan_config_args(argv, parser)
-    if no_config and config_path:
+    # 'is not None', а не просто truthy: '--config ""' — тоже явный запрос
+    # файла, конфликт с --no-config должен ловиться и с пустым значением.
+    if no_config and config_path is not None:
         parser.error("--no-config несовместим с --config")
     if no_config:
         return None
-    if config_path:
-        path = Path(config_path)
+    if config_path is not None:
+        # '--config ""' — явный запрос своего файла: пустой путь это ошибка,
+        # а не тихий откат к ~/.ymd/config.ini. '~' раскрываем сами: cmd.exe
+        # на Windows не раскрывает тильде.
+        if not config_path.strip():
+            parser.error("--config: пустой путь к файлу")
+        path = Path(config_path).expanduser()
         if not path.is_file():
             parser.error(f"--config: файл не найден: {config_path}")
         return path
@@ -799,9 +833,12 @@ def parse_args(
 
     # Конфиг-файл: значения из [ymd] становятся defaults парсера, поэтому
     # приоритет CLI > config.ini > значения по умолчанию соблюдается.
-    config_path = _resolve_config_path(argv, parser)
-    if config_path is not None:
-        parser.set_defaults(**_load_config_file(config_path, parser))
+    # --help/--version конфиг НЕ загружают: сломанный config.ini не должен
+    # мешать посмотреть справку (parser.error завершился бы с кодом 2).
+    if not any(arg in _EXIT_EARLY_FLAGS for arg in argv):
+        config_path = _resolve_config_path(argv, parser)
+        if config_path is not None:
+            parser.set_defaults(**_load_config_file(config_path, parser))
 
     args = parser.parse_args(argv)
 
@@ -849,4 +886,16 @@ def parse_args(
         no_check_certificate=args.no_check_certificate,
         debug=args.debug,
     )
+
+    # '~' раскрываем в единой точке: и CLI-флаги, и значения config.ini
+    # приходят через argparse-десты, поэтому одна обработка покрывает оба
+    # источника (cmd.exe на Windows тильде не раскрывает). Path.expanduser
+    # даёт консистентные сепараторы на Windows (без смешанных '\' и '/');
+    # уже раскрытые пути не меняются.
+    config.output_dir = str(Path(config.output_dir).expanduser())
+    if config.download_archive:
+        config.download_archive = str(Path(config.download_archive).expanduser())
+    if config.batch_file:
+        config.batch_file = str(Path(config.batch_file).expanduser())
+
     return parser, config

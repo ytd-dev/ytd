@@ -4,6 +4,7 @@ Yandex Music Downloader — загрузчик музыки с Яндекс.Му
 
 from ymd.api import (
     LinkResolver,
+    RateLimitError,
     create_client_from_config,
     get_token_via_device_flow,
     init_client,
@@ -31,7 +32,6 @@ from ymd.exceptions import (
     PathError,
     PlaylistNotFoundError,
     QualityError,
-    RateLimitError,
     ResolveError,
     TagError,
     TrackNotFoundError,

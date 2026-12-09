@@ -19,6 +19,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from ymd.exceptions import FileSystemError
 from ymd.filesystem.paths import ensure_directory
 
 logger = logging.getLogger(__name__)
@@ -68,7 +69,10 @@ class DownloadArchive:
     """
 
     def __init__(self, path: str | Path) -> None:
-        self.path = Path(path)
+        # '~' раскрываем и здесь: архив могут создать напрямую, минуя
+        # parse_args; Path.expanduser идемпотентен и даёт консистентные
+        # сепараторы на Windows.
+        self.path = Path(path).expanduser()
         self._ids: set[str] | None = None
 
     # ---------------------------------------------------------------- чтение
@@ -149,9 +153,10 @@ class DownloadArchive:
             ensure_directory(self.path.parent)
             with self.path.open("a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
-        except OSError as e:
+        except (OSError, FileSystemError) as e:
             # архив — удобство, а не обязательное условие: сбой записи не
-            # отменяет уже сохранённый трек
+            # отменяет уже сохранённый трек. FileSystemError (не OSError!) —
+            # это ensure_directory при неудачном создании каталога.
             logger.warning(f"Не удалось дописать архив {self.path}: {e}")
             return
         ids.add(normalized)

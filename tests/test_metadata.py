@@ -270,9 +270,20 @@ def test_clear_cache(tmp_path: Path) -> None:
 
 
 def test_cache_dir_created(tmp_path: Path) -> None:
+    """Каталог кэша создаётся лениво: конструктор его не создаёт, первая запись — да.
+
+    Раньше mkdir происходил в __init__: прогон --no-covers не должен оставлять
+    после себя каталог-пустышку в корне профиля пользователя.
+    """
     client, _ = cover_client(tmp_path)
-    CoverDownloader(client, cache_dir=tmp_path / "deep" / "covers")
-    assert (tmp_path / "deep" / "covers").is_dir()
+    cache_dir = tmp_path / "deep" / "covers"
+    CoverDownloader(client, cache_dir=cache_dir)
+    assert not cache_dir.exists(), "конструирование не должно создавать каталог кэша"
+
+    track = make_track(cover_uri="avatars.yandex.net/x/%%", client=client)
+    cover = CoverDownloader(client, cache_dir=cache_dir).download_cover(track, size="600x600")
+    assert cover is not None
+    assert cache_dir.is_dir(), "первая запись в кэш должна создать каталог"
 
 
 def test_cache_key_ignores_cover_uri_version(tmp_path: Path) -> None:

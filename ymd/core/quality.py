@@ -253,7 +253,9 @@ def decide_quality(
     Определяет, как сохранить файл с учётом запрошенного качества и ответа API.
 
     Правила (матрица v0.0.2):
-      * quality 0/1 → .m4a (AAC 64/192). С --force-mp3 → MP3 64/192 (ffmpeg).
+      * quality 0/1 → .m4a (AAC 64/192). С --force-mp3 → MP3 64/192 (ffmpeg);
+        битрейт источника ниже целевого не апскейлируется — транскод в битрейт
+        источника (AAC 64 при -q 1 --force-mp3 → MP3 64, не MP3 192).
       * quality 192/256/320 → всегда .mp3:
           FLAC-источник  → MP3 запрошенного битрейта (CBR, через ffmpeg);
           AAC/MP3        → MP3 битрейта min(запрошенный, источник);
@@ -304,8 +306,12 @@ def decide_quality(
                 plan.output_extension = ".mp3"
                 plan.target_codec = "mp3"
                 plan.should_convert = True
-                plan.target_bitrate = target
-                plan.reason = f"--force-mp3: конвертируем в MP3 {target}kbps"
+                # Без апскейла: AAC 64 при -q 1 --force-mp3 не апскейлируется
+                # в MP3 192 — то же правило min(запрошенный, источник), что и
+                # для lossy-источников ниже.
+                effective = bitrate if (bitrate and 0 < bitrate < target) else target
+                plan.target_bitrate = effective
+                plan.reason = f"--force-mp3: конвертируем в MP3 {effective}kbps"
             else:
                 plan.reason = "AAC в контейнере MP4 (.m4a) как есть"
             return plan
@@ -317,12 +323,19 @@ def decide_quality(
         if force_mp3:
             plan.output_extension = ".mp3"
             plan.target_codec = "mp3"
-            if codec == "mp3" and bitrate == target:
-                plan.reason = f"Уже MP3 {target}kbps, перекодирование не требуется"
+            # Без апскейла: если источник ниже целевого AAC-битрейта (например
+            # MP3 128 при -q 1 --force-mp3), транскодируем в битрейт источника —
+            # то же правило min(запрошенный, источник), что и для -q 192/256/320.
+            effective = target
+            if bitrate and 0 < bitrate < target:
+                effective = bitrate
+            if codec == "mp3" and bitrate == effective:
+                # источник уже MP3 целевого битрейта — сохраняем как есть
+                plan.reason = f"Уже MP3 {effective}kbps, перекодирование не требуется"
             else:
                 plan.should_convert = True
-                plan.target_bitrate = target
-                plan.reason = f"--force-mp3: {codec_label} → MP3 {target}kbps"
+                plan.target_bitrate = effective
+                plan.reason = f"--force-mp3: {codec_label} → MP3 {effective}kbps"
             return plan
 
         plan.output_extension = native_ext

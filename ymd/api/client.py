@@ -5,6 +5,7 @@
 
 import contextlib
 import logging
+import math
 import os
 import time
 import warnings
@@ -73,6 +74,10 @@ def _parse_retry_after(value: str | None) -> float | None:
     except ValueError:
         pass
     else:
+        # 'inf'/'nan' — формально валидные float: inf заморозил бы time.sleep,
+        # nan вернул бы из time.sleep ValueError. Считаем их нераспознанными.
+        if not math.isfinite(seconds):
+            return None
         return max(seconds, 0.0)
     with contextlib.suppress(TypeError, ValueError, OverflowError):
         moment = parsedate_to_datetime(text)
@@ -417,9 +422,10 @@ def _save_token_to_user_env(token_str: str) -> None:
     Существующие остальные строки файла сохраняются; строка токена заменяется, а
     её дубликаты удаляются (несколько YANDEX_MUSIC_TOKEN= с разными значениями
     читаются разными загрузчиками .env по-разному). Файл создаётся сразу с правами
-    0600 (os.open), а не «write_text + chmod» — иначе между записью и chmod он
-    доступен на чтение всем в системе. Ошибка записи не прерывает работу: токен всё
-    равно будет возвращён.
+    0600 (os.open), а для уже существующего права выставляются fchmod'ом ДО
+    записи — иначе «write_text + chmod» оставлял бы токен на мгновение доступным
+    на чтение всем в системе (например, со старыми 0644 от прежней версии
+    ymd). Ошибка записи не прерывает работу: токен всё равно будет возвращён.
     """
     try:
         config_dir = Path.home() / ".ymd"
@@ -447,6 +453,11 @@ def _save_token_to_user_env(token_str: str) -> None:
         # из os.open для уже существующего файла, поэтому ниже ещё os.chmod).
         fd = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
+            # Для УЖЕ существующего файла mode у os.open не применяется: права
+            # 0600 выставляем fchmod'ом ДО записи, чтобы токен не лёг на мгновение
+            # в файл со старыми (например 0644) правами.
+            with contextlib.suppress(AttributeError, OSError):
+                os.fchmod(fd, 0o600)
             os.write(fd, data)
         finally:
             os.close(fd)

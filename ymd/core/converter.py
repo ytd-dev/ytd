@@ -46,6 +46,11 @@ FFMPEG_INSTALL_HINTS: tuple[tuple[str, str], ...] = (
     ("macOS", "brew install ffmpeg"),
 )
 
+# Таймаут одного запуска ffmpeg, секунд: FLAC-альбом на 10+ томов транскодируется
+# минуты, но «часовые» проасы ffmpeg не нужны. Именованная константа — чтобы
+# порог можно было найти и подкрутить, не вычитывая его из тела subprocess.run.
+FFMPEG_TIMEOUT = 600
+
 
 def ffmpeg_missing_message(reason: str | None = None) -> str:
     """Текст предупреждения об отсутствии ffmpeg: последствия и команды установки."""
@@ -218,7 +223,7 @@ class AudioConverter:
                 args,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                timeout=600,
+                timeout=FFMPEG_TIMEOUT,
                 check=False,  # код возврата разбирается ниже: нужен '.part', а не исключение
             )
         except subprocess.TimeoutExpired:

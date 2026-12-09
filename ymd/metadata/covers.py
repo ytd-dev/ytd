@@ -52,6 +52,9 @@ def _parse_image_dimensions(data: bytes) -> tuple[int, int] | None:
     как big-endian uint32.
     JPEG: проход по маркерам 0xFF до первого SOF*-сегмента кадра; сегменты DHT
     (0xC4), DAC (0xCC) и JPG (0xC8) пропускаются — размеров кадра в них нет.
+    Выравнивающие 0xFF перед маркером пропускаются циклом (несколько подряд —
+    тоже); EOI и начало энтропийных данных (SOS) обрывают поиск — размеры
+    кадра дальше недостижимы.
     Высота и ширина читаются из полезной нагрузки SOF (точность 1 байт,
     затем высота и ширина — по 2 байта).
 
@@ -68,15 +71,26 @@ def _parse_image_dimensions(data: bytes) -> tuple[int, int] | None:
         pos = 2
         end = len(data)
         while pos < end - 1:
+            # В JPEG каждый маркер начинается с 0xFF: байт без этого префикса
+            # — мусор (например, случайный 0xC0 в полезной нагрузке), а не
+            # маркер. Без этого скана любой не-0xFF байт принимался за маркер.
             if data[pos] != 0xFF:
                 pos += 1
                 continue
-            marker = data[pos + 1]
-            pos += 2
-            if marker == 0xFF:  # выравнивающие байты 0xFF перед маркером
-                continue
-            if marker == 0x01 or 0xD0 <= marker <= 0xD7:
-                continue  # маркеры без полезной нагрузки (RSTn, TEM, SOI...)
+            # Выравнивающие 0xFF перед маркером пропускаем ЦИКОМ: прежний код
+            # съедал их попарно (marker == 0xFF -> continue) и на серии из
+            # трёх и более 0xFF перед SOF мог пройти мимо самого маркера.
+            while pos < end and data[pos] == 0xFF:
+                pos += 1
+            if pos >= end - 1:
+                break
+            marker = data[pos]
+            pos += 1
+            if marker in (0x00, 0x01) or 0xD0 <= marker <= 0xD8:
+                continue  # stuffed-байт / маркеры без полезной нагрузки (RSTn, TEM, SOI...)
+            if marker in (0xD9, 0xDA):
+                # EOI или начало энтропийных данных (SOS): заголовки дальше не искать
+                return None
             if pos + 2 > end:
                 break
             segment_len = struct.unpack(">H", data[pos : pos + 2])[0]
@@ -145,7 +159,10 @@ class CoverDownloader:
     def __init__(self, client: Client, cache_dir: Path | None = None):
         self.client = client
         self.cache_dir = cache_dir or Path.home() / ".ymd" / "covers"
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        # Каталог кэша создаётся ЛЕНИВО — в download_cover() перед первой
+        # записью: загрузчик конструируется и для прогонов, где обложки не
+        # качаются вовсе (--list-only, --dry-run, --recheck), а создавать
+        # ~/.ymd/covers на диске всем им не нужно.
         self._cache: OrderedDict[str, CoverData] = OrderedDict()
         # cover_uri, для которых уже напечатано предупреждение о родном размере:
         # у треков альбома обложка одна, и из кэша предупреждение не дублируется.
@@ -241,6 +258,8 @@ class CoverDownloader:
                 if use_cache:
                     self._remember(cache_key, cover_data)
                     try:
+                        # Ленивое создание каталога кэша (см. __init__).
+                        self.cache_dir.mkdir(parents=True, exist_ok=True)
                         with open(cache_file, "wb") as f:
                             f.write(cover_data.data)
                     except OSError as e:
@@ -307,8 +326,12 @@ class CoverDownloader:
     def clear_cache(self):
         """Очищает кэш обложек."""
         self._cache.clear()
-        for file in self.cache_dir.glob("*.cache"):
-            file.unlink()
+        if self.cache_dir.is_dir():
+            for file in self.cache_dir.glob("*.cache"):
+                # Файл мог исчезнуть между glob() и unlink() (или быть
+                # недоступен) — чистка кэша не должна ронять вызывающий код.
+                with suppress(OSError):
+                    file.unlink()
         logger.debug("Кэш обложек очищен")
 
 

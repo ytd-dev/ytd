@@ -21,6 +21,7 @@ from ymd.api.resolver import (
 from ymd.cli.parser import parse_args
 from ymd.config import AppConfig
 from ymd.core.downloader import (
+    STATUS_ERROR,
     STATUS_PLAN,
     STATUS_SKIPPED,
     STATUS_UNAVAILABLE,
@@ -291,11 +292,21 @@ def _handle_resolved_source(
         to_download = sum(1 for r in results if r.status == STATUS_PLAN)
         skipped = sum(1 for r in results if r.status == STATUS_SKIPPED)
         unavailable = sum(1 for r in results if r.status == STATUS_UNAVAILABLE)
+        errors = sum(1 for r in results if r.status == STATUS_ERROR)
         print("\n📋 ПЛАН (--dry-run; ничего не скачано и не записано):")
         print(f"  ⬇️ К скачиванию: {to_download}")
         print(f"  ⏭️ Пропущено (уже есть): {skipped}")
         print(f"  🚫 Недоступно: {unavailable}")
-        return EXIT_SUCCESS, None
+        if errors:
+            print(f"  ❌ Ошибки: {errors}")
+        # Статистика для сводки пакета: в dry-run download_tracks не вызывается,
+        # но «ИТОГИ ПАКЕТА» должны показывать число обработанных треков, а не 0.
+        # DownloadStats.add() не учитывает STATUS_PLAN (он ушёл бы в «ошибки»),
+        # поэтому счётчики собираем вручную.
+        stats = DownloadStats(
+            total=len(results), skipped=skipped, unavailable=unavailable, errors=errors
+        )
+        return EXIT_SUCCESS, stats
 
     if config.list_only:
         if list_sink is not None:
@@ -303,7 +314,7 @@ def _handle_resolved_source(
             list_sink.extend(tracks)
             if config.save_unavailable:
                 downloader.mark_unavailable(tracks)
-            return EXIT_SUCCESS, None
+            return EXIT_SUCCESS, DownloadStats(total=len(tracks))
         path = save_tracks_list(tracks, config.output_dir)
         print(f"Список сохранён: {path}")
         if config.save_unavailable:
@@ -313,7 +324,7 @@ def _handle_resolved_source(
             report_path = downloader.save_unavailable_report()
             if report_path is not None:
                 print(f"Список недоступных треков сохранён: {report_path}")
-        return EXIT_SUCCESS, None
+        return EXIT_SUCCESS, DownloadStats(total=len(tracks))
 
     stats = downloader.download_tracks(tracks)
     stats.print_summary()
@@ -326,7 +337,9 @@ def _handle_resolved_source(
             print(f"Плейлист сохранён: {m3u_path}")
 
     if config.save_unavailable:
-        report_path = downloader.save_unavailable_report()
+        # clear=True: в пакетном режиме (--batch-file) отчёт каждой ссылки
+        # пишется своим файлом и не включает недоступные треки прошлых ссылок.
+        report_path = downloader.save_unavailable_report(clear=True)
         if report_path is not None:
             print(f"Список недоступных треков сохранён: {report_path}")
 
@@ -421,7 +434,9 @@ def _run_batch(config: AppConfig, client, downloader: TrackDownloader, links: Se
             report_path = downloader.save_unavailable_report()
             if report_path is not None:
                 print(f"Список недоступных треков сохранён: {report_path}")
-    elif not config.list_only and total.total:
+    elif not config.list_only and not config.dry_run and total.total:
+        # В dry-run «СТАТИСТИКА ЗАГРУЗКИ» (Скачано: 0) бессмысленна: план
+        # каждого источника напечатан выше, в сводке пакета — только треки.
         total.print_summary()
 
     print(
@@ -533,7 +548,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         _warn_if_ffmpeg_needed(config, downloader, has_source)
 
         if config.batch_file and batch_links is not None:
-            return _run_batch(config, client, downloader, batch_links)
+            rc = _run_batch(config, client, downloader, batch_links)
+            # --recheck после пакетной закачки: раньше return обходил проверку
+            # ниже, и --batch-file --recheck молча не проверял битрейты.
+            if config.recheck:
+                rc = rc or _run_recheck(config)
+            return rc
 
         resolved = _resolve_source(config, client)
         rc, _stats = _handle_resolved_source(config, downloader, resolved)

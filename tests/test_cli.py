@@ -401,7 +401,7 @@ class FakeDownloader:
 
         return Stats()
 
-    def save_unavailable_report(self) -> Path | None:
+    def save_unavailable_report(self, clear: bool = False) -> Path | None:
         return Path("unavailable.txt")
 
 

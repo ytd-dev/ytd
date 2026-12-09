@@ -5,6 +5,7 @@
 
 import contextlib
 import logging
+import os
 import sys
 import time
 from collections.abc import Iterable
@@ -26,7 +27,12 @@ from ymd.core.quality import (
     describe_available,
     select_download_info,
 )
-from ymd.exceptions import AuthenticationError, ConversionError, DownloadError
+from ymd.exceptions import (
+    AuthenticationError,
+    ConversionError,
+    DownloadError,
+    FileSystemError,
+)
 from ymd.filesystem.naming import FileNamer
 from ymd.filesystem.paths import (
     SourceType,
@@ -245,6 +251,9 @@ class TrackDownloader:
         )
         # Результаты последнего download_tracks (для --write-m3u).
         self.last_results: list[DownloadResult] = []
+        # Пути уже записанных .m3u8 в этом прогоне: в пакетном режиме
+        # (--batch-file) второй одноимённый плейлист не затирает первый.
+        self._written_m3u_paths: set[str] = set()
 
     # ------------------------------------------------------------- file info
 
@@ -286,11 +295,15 @@ class TrackDownloader:
         """Собирает словарь данных трека для шаблона --path-pattern."""
         from ymd.metadata.tags import TagWriter as _TW
 
+        # _track_field вместо прямого track.id/duration_ms: функцию вызывают и
+        # для кратких треков (TrackShort без id/duration_ms) — AttributeError
+        # здесь уронил бы весь прогон вместо ошибки одного трека.
+        track_id = _track_field(track, "id")
         if track_number is None:
-            track_number = self._global_numbers.get(str(track.id))
+            track_number = self._global_numbers.get(str(track_id))
         base = _TW()._extract_track_info(track, explicit_track_number=track_number)
         return {
-            "id": track.id,
+            "id": track_id,
             "title": base["title"],
             "artists": base["artists"],
             "album": base["album_title"],
@@ -300,10 +313,22 @@ class TrackDownloader:
             "disc_number": base["disc_number"],
             "year": base["year"],
             "genre": base["genre"],
-            "duration": int((track.duration_ms or 0) // 1000) or None,
+            "duration": int((_track_field(track, "duration_ms") or 0) // 1000) or None,
             "bitrate": bitrate,
             "playlist": self.playlist_title,
         }
+
+    @staticmethod
+    def _stem_key(stem: str) -> str:
+        """
+        Ключ сравнения имён файлов для --skip-existing.
+
+        На Windows файловая система нечувствительна к регистру: 'Song.mp3'
+        затмевает 'song.mp3'. Без casefold повторный прогон на Windows качал
+        бы трек заново вместо --skip-existing. На Linux/macOS регистр значим —
+        там 'Song.mp3' и 'song.mp3' действительно разные файлы.
+        """
+        return stem.casefold() if os.name == "nt" else stem
 
     def _is_already_downloaded(self, full_path: Path) -> bool:
         """
@@ -318,11 +343,11 @@ class TrackDownloader:
         для альбома на 30 треков это 1 обход вместо 30 (на сетевом диске
         разницу видно особенно отчётливо).
         """
-        return full_path.stem in self._audio_stems(full_path.parent)
+        return self._stem_key(full_path.stem) in self._audio_stems(full_path.parent)
 
     def _existing_audio_name(self, full_path: Path) -> str | None:
         """Реальное имя уже скачанного файла с таким же базовым именем (для вывода)."""
-        return self._audio_stems(full_path.parent).get(full_path.stem)
+        return self._audio_stems(full_path.parent).get(self._stem_key(full_path.stem))
 
     def _audio_stems(self, parent: Path) -> dict[str, str]:
         """Базовые имена аудиозаписей каталога → их фактические имена.
@@ -342,7 +367,7 @@ class TrackDownloader:
             logger.debug(f"Каталог {parent} не прочитан: {e}")
             return {}
         stems = {
-            entry.stem: entry.name
+            self._stem_key(entry.stem): entry.name
             for entry in entries
             if entry.is_file() and entry.suffix.lower() in AUDIO_SUFFIXES
         }
@@ -353,7 +378,7 @@ class TrackDownloader:
         """Дополняет кэш каталога свежескачанным файлом (иначе он «исчезнет» из вида)."""
         cached = self._listing_cache.get(path.parent)
         if cached is not None and path.suffix.lower() in AUDIO_SUFFIXES:
-            cached[path.stem] = path.name
+            cached[self._stem_key(path.stem)] = path.name
 
     def _reserve_path(self, rel_path: str, track_id: str) -> str:
         """
@@ -569,6 +594,15 @@ class TrackDownloader:
                     logger.warning(f"Не удалось получить полный трек: {e}")
             if fetched is not None and hasattr(fetched, "title"):
                 full = fetched
+            else:
+                # Раскрыть краткий трек не удалось (встроенного .track нет, а
+                # fetch_track()/пакетная догрузка не сработали). Без title/
+                # artists не собрать ни путь, ни теги: раньше такой трек падал
+                # с AttributeError в _build_track_info и ронял ВЕСЬ прогон —
+                # теперь ошибка одного трека (STATUS_ERROR -> rc=1).
+                return DownloadResult(
+                    STATUS_ERROR, track=track, message="Не удалось получить метаданные трека"
+                )
 
         title_line = _display_title(full)
 
@@ -637,7 +671,14 @@ class TrackDownloader:
         print(f"  {plan.save_action()}: {plan.output_extension} ({plan.reason})")
 
         # 6. Скачивание сразу в '.part': тело трека не хранится в памяти целиком
-        ensure_directory(full_path.parent)
+        try:
+            ensure_directory(full_path.parent)
+        except FileSystemError as e:
+            # права/диск/длина пути: ошибка одного трека, а не всего прогона
+            # (раньше FileSystemError пробрасывался и обрывал закачку)
+            return DownloadResult(
+                STATUS_ERROR, track=full, message=f"Не удалось создать каталог: {e}"
+            )
         native_ext = NATIVE_EXTENSIONS.get(info.codec, ".dat")
         tmp_path = full_path.parent / (base_name + native_ext)
 
@@ -654,12 +695,24 @@ class TrackDownloader:
                 full_path if full_path.exists() else (tmp_path if tmp_path.exists() else None)
             )
             if collision is not None:
-                unique = get_unique_filename(collision)
-                tmp_path = tmp_path.with_name(unique.stem + native_ext)
+                # Суффикс « (N)» подбираем так, чтобы на диске не было НИ итогового
+                # файла ({stem}{full_path.suffix}), НИ нативного ({stem}{native_ext}):
+                # get_unique_filename проверял только одно расширение, и
+                # os.replace молча перезаписывал бы чужой файл второго контейнера.
+                stem = collision.stem
+                counter = 1
+                while True:
+                    candidate_stem = f"{stem} ({counter})"
+                    if not full_path.with_name(candidate_stem + full_path.suffix).exists() and not (
+                        tmp_path.with_name(candidate_stem + native_ext).exists()
+                    ):
+                        break
+                    counter += 1
+                tmp_path = tmp_path.with_name(candidate_stem + native_ext)
                 renumbered = True
                 print(
                     f"  ⚠️ Совпадение имён: {collision.name} уже существует — сохраняем как "
-                    f"{unique.stem}{full_path.suffix}"
+                    f"{candidate_stem}{full_path.suffix}"
                 )
 
         # Скачивание в файл-заметку '.part': недокачанный файл не выглядит
@@ -801,7 +854,9 @@ class TrackDownloader:
             stats.add(result)
             if result.status == STATUS_ERROR:
                 print(f"  ❌ {result.message}")
-            if self.config.delay and i < total:
+            # Пропущенные треки (--skip-existing/архив) не тратят трафик —
+            # пауза --delay между ними не нужна: она нужна API, а не диску.
+            if self.config.delay and i < total and result.status != STATUS_SKIPPED:
                 time.sleep(self.config.delay)
 
         return stats
@@ -968,6 +1023,29 @@ class TrackDownloader:
 
     def _plan_track(self, track: Any, index: int, total: int) -> DownloadResult:
         """План одного трека для --dry-run (только чтение, без записи на диск)."""
+        # Архив в --dry-run только читается — и проверяется ПЕРВЫМ, как в
+        # download_track(): для трека из архива путь не нужен, а план
+        # «скачал бы» для уже скачанного трека вводил бы в заблуждение.
+        if self.archive is not None and self.archive.contains(track):
+            print(f"[{index}/{total}] ⏭️ Пропустил бы (уже в архиве): {_display_title(track)}")
+            return DownloadResult(
+                STATUS_SKIPPED, track=track, message="Трек уже в архиве (--download-archive)"
+            )
+
+        # TrackShort без метаданных: встроенный полный .track или ошибка этого
+        # трека (как в download_track) — без AttributeError в _build_track_info.
+        full: Any = track
+        if not hasattr(full, "title"):
+            inner = getattr(full, "track", None)
+            if inner is not None and hasattr(inner, "title"):
+                full = inner
+            else:
+                print(f"[{index}/{total}] ❌ Ошибка: не удалось получить метаданные трека")
+                return DownloadResult(
+                    STATUS_ERROR, track=track, message="Не удалось получить метаданные трека"
+                )
+        track = full
+
         title_line = _display_title(track)
 
         if getattr(track, "available", None) is False or getattr(track, "error", None):
@@ -981,13 +1059,6 @@ class TrackDownloader:
         track_info = self._build_track_info(track, None, track_number=number)
         rel_path = self.namer.format_filename(track_info, self.path_pattern, extension="")
         rel_path = self._reserve_path(rel_path, track_id)
-
-        # Архив в --dry-run только читается: файл не создаётся и не изменяется.
-        if self.archive is not None and self.archive.contains(track):
-            print(f"[{index}/{total}] ⏭️ Пропустил бы (уже в архиве): {title_line}")
-            return DownloadResult(
-                STATUS_SKIPPED, track=track, message="Трек уже в архиве (--download-archive)"
-            )
 
         if self.config.skip_existing:
             full_path = Path(self.config.output_dir) / rel_path
@@ -1192,24 +1263,52 @@ class TrackDownloader:
           относительный путь с прямыми слэшами '/';
         - порядок треков — исходный порядок источника; в список входят и
           скачанные, и пропущенные по --skip-existing (если файл реально
-          найден в целевой папке); недоступные и упавшие пропускаются;
+          найден в целевой папке), и пропущенные по --download-archive
+          (файл ищется на диске по ожидаемому пути); недоступные и упавшие
+          пропускаются;
         - расположение: если все файлы в одном подкаталоге --dir — .m3u8 там,
-          иначе — в --dir; имя санитайзится через sanitize_filename;
+          иначе — в --dir; пути в .m3u8 ВСЕГДА относительны каталога самого
+          .m3u8 (иначе плеер не нашёл бы треки в подкаталоге);
+        - имя санитайзится через sanitize_filename; в пределах одного прогона
+          (в т.ч. --batch-file) одноимённый плейлист не затирает первый;
         - если на диске 0 треков источника — файл не создаётся (возврат None).
 
         Returns:
             Путь к созданному .m3u8 либо None (нечего писать).
         """
         output_root = Path(self.config.output_dir)
-        entries: list[tuple[str, int, Path, str]] = []  # (rel_posix, сек, путь, подпись)
+        entries: list[tuple[int, Path, str]] = []  # (сек, путь, подпись)
         for result in self.last_results:
             if result.status not in (STATUS_DOWNLOADED, STATUS_SKIPPED):
                 continue
             path = result.path
             if path is None:
-                continue
-            if not path.exists():
-                # пропуск по архиву/плану без файла: ищем реальный файл рядом
+                # Пропуск по --download-archive: путь до проверки архива не
+                # вычислялся. Если у трека есть метаданные и шаблон не зависит
+                # от API, восстанавливаем ожидаемый путь и ищем реальный файл
+                # на диске — иначе повторный прогон с --download-archive
+                # --write-m3u терял бы весь плейлист.
+                track = result.track
+                if track is None or not hasattr(track, "title"):
+                    continue
+                if self._pattern_needs_api():
+                    continue
+                track_id = str(_track_field(track, "id") or "")
+                number = self._global_numbers.get(track_id)
+                track_info = self._build_track_info(track, None, track_number=number)
+                rel_path = self.namer.format_filename(
+                    track_info, self.path_pattern, extension=".mp3"
+                )
+                expected = output_root / rel_path
+                actual = self._existing_audio_name(expected)
+                if actual is None:
+                    continue
+                path = expected.parent / actual
+            elif not path.exists():
+                # Путь есть, но файла на диске там нет: имя могло разрешиться
+                # иначе (регистр, суффикс коллизии) или файл перенесли после
+                # скачивания. Ищем реальный файл рядом, иначе трек пропускаем,
+                # чтобы в .m3u8 не попал битый путь.
                 actual = self._existing_audio_name(path)
                 if actual is None:
                     continue
@@ -1217,28 +1316,50 @@ class TrackDownloader:
             track = result.track
             duration_ms = _track_field(track, "duration_ms") or 0
             duration_sec = int(duration_ms) // 1000 if duration_ms else -1
-            label = f"{_artists_string(track)} - {_title_string(track)}"
-            entries.append((self._m3u_relpath(path, output_root), duration_sec, path, label))
+            # Подпись в одну строку: перенос строки в названии трека сломал бы
+            # формат .m3u8 (каждая директива — на своей строке).
+            label = " ".join(f"{_artists_string(track)} - {_title_string(track)}".splitlines())
+            entries.append((duration_sec, path, label))
 
         if not entries:
             return None
 
-        parents = {path.parent for _rel, _dur, path, _label in entries}
+        # Расположение .m3u8 — по ФАКТИЧНЫМ местам файлов: если все в одном
+        # подкаталоге --dir, плейлист там (а пути в нём — относительно этого
+        # подкаталога), иначе — в корне --dir.
+        parents = {path.parent for _dur, path, _label in entries}
         m3u_dir = parents.pop() if len(parents) == 1 else output_root
 
         name = sanitize_filename(name_hint or "playlist").strip() or "playlist"
         m3u_path = m3u_dir / f"{name}.m3u8"
+        # Ключ — _stem_key (casefold на Windows): там 'Hits.m3u8' и 'hits.m3u8'
+        # — один и тот же файл, дедуп должен срабатывать независимо от регистра.
+        if self._stem_key(str(m3u_path)) in self._written_m3u_paths:
+            # Второй плейлист с тем же именем в том же прогоне (типично для
+            # --batch-file с двумя плейлистами «Мои хиты») — не затираем
+            # первый. На NTFS 'Hits.m3u8' и 'hits.m3u8' — один файл, а
+            # get_unique_filename по регистру его не увидит: подбираем
+            # кандидата по existence И по casefold-ключу этого прогона.
+            counter = 1
+            candidate = m3u_dir / f"{name} ({counter}).m3u8"
+            while candidate.exists() or self._stem_key(str(candidate)) in self._written_m3u_paths:
+                counter += 1
+                candidate = m3u_dir / f"{name} ({counter}).m3u8"
+            m3u_path = candidate
 
         lines = ["#EXTM3U"]
-        for rel_posix, duration_sec, _path, label in entries:
+        for duration_sec, path, label in entries:
             lines.append(f"#EXTINF:{duration_sec},{label}")
-            lines.append(rel_posix)
+            lines.append(self._m3u_relpath(path, m3u_dir))
         try:
             ensure_directory(m3u_path.parent)
             m3u_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        except OSError as e:
+        except (OSError, FileSystemError) as e:
+            # плейлист — справочный файл: сбой записи не должен ронять прогон,
+            # в котором треки уже скачаны (FileSystemError — не OSError)
             logger.warning(f"Не удалось записать плейлист {m3u_path}: {e}")
             return None
+        self._written_m3u_paths.add(self._stem_key(str(m3u_path)))
         return m3u_path
 
     @staticmethod
@@ -1261,12 +1382,23 @@ class TrackDownloader:
                 self.unavailable_tracks.append(track)
         return self.unavailable_tracks
 
-    def save_unavailable_report(self) -> Path | None:
-        """Сохраняет список недоступных треков (--save-unavailable)."""
+    def save_unavailable_report(self, clear: bool = False) -> Path | None:
+        """
+        Сохраняет список недоступных треков (--save-unavailable).
+
+        Args:
+            clear: очистить список после УСПЕШНОЙ записи. В пакетном режиме
+                (--batch-file) каждый прогон отчёта относится к одной ссылке:
+                без очистки отчёт следующей ссылки включал бы недоступные
+                треки всех предыдущих (дубликаты в каждом последующем файле).
+                При сбое записи список НЕ очищается — данные не теряются.
+
+        Returns:
+            Путь к файлу отчёта либо None (список пуст или запись не удалась).
+        """
         if not self.unavailable_tracks:
             return None
         path = Path(self.config.output_dir) / f"unavailable_tracks_{_timestamp()}.txt"
-        ensure_directory(path.parent)
         lines = []
         for i, track in enumerate(self.unavailable_tracks, start=1):
             artists = _artists_string(track)
@@ -1275,7 +1407,16 @@ class TrackDownloader:
             lines.append(f"{i:4}. {artists} - {_title_string(track)}")
             lines.append(f"     ID: {getattr(track, 'id', '?')}")
             lines.append(f"     Альбом: {album}")
-        path.write_text("\n".join(lines), encoding="utf-8")
+        try:
+            ensure_directory(path.parent)
+            path.write_text("\n".join(lines), encoding="utf-8")
+        except (OSError, FileSystemError) as e:
+            # Отчёт — справочный файл: сбой записи не должен ронять прогон,
+            # в котором треки уже скачаны.
+            logger.warning(f"Не удалось сохранить список недоступных треков {path}: {e}")
+            return None
+        if clear:
+            self.unavailable_tracks.clear()
         return path
 
 
@@ -1409,7 +1550,13 @@ def save_tracks_list(tracks: Iterable[Track], output_dir: str) -> Path:
         else:
             lines.append(f"{album_artists} - {title}")
 
-    path.write_text("\n".join(lines), encoding="utf-8")
+    try:
+        path.write_text("\n".join(lines), encoding="utf-8")
+    except OSError as e:
+        # Список — основной результат --list-only: сбой записи это ошибка
+        # прогона, но сообщаем её типизированной ошибкой (rc=1, чистое
+        # сообщение без трейсбека), а не сырым OSError.
+        raise FileSystemError(f"Не удалось сохранить список треков {path}: {e}") from e
     return path
 
 
@@ -1489,7 +1636,9 @@ def recheck_bitrates(
     groups: dict[int, list[Path]] = {}
     root = Path(output_dir)
     for file in sorted(root.glob("**/*")):
-        if file.suffix.lower() not in AUDIO_SUFFIXES:
+        # is_file() — иначе каталог с именем 'dir.mp3/' прошёл бы фильтр по
+        # суффиксу и popал в группу «ошибка чтения» (-1) как нечитаемый файл.
+        if not file.is_file() or file.suffix.lower() not in AUDIO_SUFFIXES:
             continue
         try:
             kbps = probe_bitrate(file)
@@ -1518,7 +1667,12 @@ def write_bitrate_report(groups: dict[int, list[Path]], output_dir: str) -> Path
             label = "ошибка чтения"
         lines.append(f"  {label}: {count} файлов {bar}")
     report = "\n".join(lines)
-    path.write_text(report, encoding="utf-8")
     print(report)
+    try:
+        path.write_text(report, encoding="utf-8")
+    except OSError as e:
+        # Отчёт — основной результат --recheck; гистограмма уже напечатана,
+        # но сбой записи всё равно ошибка прогона (rc=1, чистое сообщение).
+        raise FileSystemError(f"Не удалось сохранить отчёт битрейтов {path}: {e}") from e
     print(f"Отчёт сохранён: {path}")
     return path
